@@ -548,6 +548,23 @@ xclipse_knob_int(const char *env_name, const char *prop_name, const char **src_o
    return -1;
 }
 
+bool
+ac_xclipse_filter_emulation(const struct radeon_info *info)
+{
+   if (!(info->xclipse_model == AC_XCLIPSE_950 && info->gfx11_shader_core &&
+         info->gfx_level >= GFX10 && info->gfx_level < GFX11 && info->desc_gfx_level == GFX11))
+      return false;
+
+   const char *source;
+   const int enabled = xclipse_knob_int("RADV_XCLIPSE_FILTER_EMU", "debug.radv_xclipse_filter_emu", &source);
+#ifdef __ANDROID__
+   /* Enable the experimental path for stock APK validation. Honor explicit overrides. */
+   if (enabled == -1 && !strcmp(source, "default"))
+      return true;
+#endif
+   return enabled == 1;
+}
+
 static enum ac_xclipse_model
 ac_model_from_chip_rev(uint32_t chip_rev)
 {

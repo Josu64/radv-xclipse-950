@@ -148,6 +148,9 @@ struct radv_physical_device {
 
    /* Whether to use the LLVM compiler backend */
    bool use_llvm;
+   bool xclipse_filter_emulation;
+   bool xclipse_othay_r16;
+   bool xclipse_othay_r16_354;
 
    /* Whether to emulate ETC2 image support on HW without support. */
    bool emulate_etc2;

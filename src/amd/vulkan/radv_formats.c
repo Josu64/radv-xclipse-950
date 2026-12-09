@@ -779,7 +779,10 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
             nearest_only = true;
       }
       if (nearest_only) {
-         tiled &= ~VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+         /* The stock-app experiment exposes only the optimal-tiling R16
+          * format backed by the active Xclipse 950 compiler pass. */
+         if (format != VK_FORMAT_R16_UNORM || !pdev->xclipse_filter_emulation)
+            tiled &= ~VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
          linear &= ~VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
       }
    }

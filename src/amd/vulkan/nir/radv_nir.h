@@ -30,10 +30,13 @@ struct vk_sampler_state_array;
 bool radv_nir_lower_xclipse_filter(nir_shader *shader, const struct radv_compiler_info *compiler_info);
 
 bool radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *compiler_info,
-                                const struct radv_shader_stage *stage);
+                                struct radv_shader_stage *stage);
 
 bool radv_nir_lower_abi(nir_shader *shader, enum amd_gfx_level gfx_level, const struct radv_shader_stage *stage,
                         const struct radv_graphics_state_key *gfx_state, uint32_t address32_hi);
+
+struct nir_tex_instr;
+bool radv_nir_lower_xclipse_r16_filter(nir_shader *shader, struct nir_tex_instr *const *only, unsigned count);
 
 bool radv_nir_lower_hit_attrib_derefs(nir_shader *shader);
 

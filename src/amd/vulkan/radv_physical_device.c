@@ -427,7 +427,7 @@ struct radv_xclipse_knob_list {
    unsigned count;
 };
 
-static bool radv_xclipse_knob_is_diagnostic(const char *entry);
+static bool radv_xclipse_skip_raw_knob(const char *entry);
 
 static void
 radv_xclipse_knob_prop_value(void *cookie, const char *name, const char *value, uint32_t serial)
@@ -435,7 +435,7 @@ radv_xclipse_knob_prop_value(void *cookie, const char *name, const char *value, 
    struct radv_xclipse_knob_list *l = cookie;
    (void)serial;
    if (strncmp(name, "debug.radv", 10) || !value[0] || l->count >= ARRAY_SIZE(l->items) ||
-       radv_xclipse_knob_is_diagnostic(name))
+       radv_xclipse_skip_raw_knob(name))
       return;
    size_t n = strlen(name) + strlen(value) + 2;
    char *s = malloc(n);
@@ -451,19 +451,21 @@ radv_xclipse_knob_prop(const prop_info *pi, void *cookie)
    __system_property_read_callback(pi, radv_xclipse_knob_prop_value, cookie);
 }
 
-/* Diagnostics-only knobs are excluded, so enabling logging does not invalidate every cached shader.
+/* Exclude diagnostics and knobs whose effective value is hashed separately.
  * Matched exactly on the name ("NAME=value" for env). */
 static bool
-radv_xclipse_knob_is_diagnostic(const char *entry)
+radv_xclipse_skip_raw_knob(const char *entry)
 {
-   static const char *const diag[] = {
+   static const char *const skip[] = {
+      "RADV_XCLIPSE_FILTER_EMU", "debug.radv_xclipse_filter_emu",
+      "RADV_XCLIPSE_OTHAY_R16", "RADV_XCLIPSE_OTHAY_R16_354",
       "RADV_XCLIPSE_LOG",     "debug.radv_xclipse_log",
       "RADV_XCLIPSE_PERF",    "debug.radv_xclipse_perf",
       "RADV_XCLIPSE_PERF_MS", "debug.radv_xclipse_perf_ms",
    };
    const size_t len = strcspn(entry, "=");
-   for (unsigned i = 0; i < ARRAY_SIZE(diag); i++) {
-      if (strlen(diag[i]) == len && !strncmp(entry, diag[i], len))
+   for (unsigned i = 0; i < ARRAY_SIZE(skip); i++) {
+      if (strlen(skip[i]) == len && !strncmp(entry, skip[i], len))
          return true;
    }
    return false;
@@ -486,7 +488,7 @@ radv_xclipse_hash_knobs(blake3_hasher *ctx)
    for (char **e = environ; e && *e; e++) {
       if ((!strncmp(*e, "RADV_", 5) || !strncmp(*e, "ACO_", 4) || !strncmp(*e, "AMD_", 4) ||
            !strncmp(*e, "NIR_", 4)) &&
-          l.count < ARRAY_SIZE(l.items) && !radv_xclipse_knob_is_diagnostic(*e)) {
+          l.count < ARRAY_SIZE(l.items) && !radv_xclipse_skip_raw_knob(*e)) {
          char *s = strdup(*e);
          if (s)
             l.items[l.count++] = s;
@@ -589,6 +591,13 @@ radv_device_get_cache_uuid(struct radv_physical_device *pdev, void *uuid)
    if (pdev->info.pci_id == 0x73a0)
       radv_xclipse_hash_knobs(&ctx);
 #endif
+
+   if (pdev->xclipse_filter_emulation)
+      _mesa_blake3_update(&ctx, "xclipse_filter_emulation", sizeof("xclipse_filter_emulation"));
+   if (pdev->xclipse_othay_r16)
+      _mesa_blake3_update(&ctx, "xclipse_othay_r16_v1", sizeof("xclipse_othay_r16_v1"));
+   if (pdev->xclipse_othay_r16_354)
+      _mesa_blake3_update(&ctx, "xclipse_othay_r16_354_v1", sizeof("xclipse_othay_r16_354_v1"));
 
 #if AMD_LLVM_AVAILABLE
    if (pdev->use_llvm && !disk_cache_get_function_identifier(LLVMInitializeAMDGPUTargetInfo, &ctx))
@@ -2829,8 +2838,9 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
    memset(p->deviceLUID, 0, VK_LUID_SIZE);
 
    snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE, "radv");
-   snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 "%s",
-            radv_get_compiler_string(pdev));
+   snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 "%s%s%s",
+            radv_get_compiler_string(pdev), pdev->xclipse_othay_r16 ? " [othay-r16-v1]" : "",
+            pdev->xclipse_othay_r16_354 ? " [othay-r16-354-v1]" : "");
 
    p->conformanceVersion = (VkConformanceVersion){
       .major = 1,
@@ -3170,6 +3180,16 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
       pdev->use_llvm = false;
    }
 #endif
+
+#if DETECT_OS_ANDROID
+   const char *othay_r16 = getenv("RADV_XCLIPSE_OTHAY_R16");
+   pdev->xclipse_othay_r16 = !pdev->use_llvm && pdev->info.xclipse_model == AC_XCLIPSE_950 &&
+                            othay_r16 && !strcmp(othay_r16, "1");
+   const char *othay_r16_354 = getenv("RADV_XCLIPSE_OTHAY_R16_354");
+   pdev->xclipse_othay_r16_354 = pdev->xclipse_othay_r16 && othay_r16_354 && !strcmp(othay_r16_354, "1");
+#endif
+   pdev->xclipse_filter_emulation =
+      !pdev->xclipse_othay_r16 && !pdev->use_llvm && ac_xclipse_filter_emulation(&pdev->info);
 
 #if DETECT_OS_ANDROID
    pdev->emulate_etc2 = !pdev->info.has_etc_support;

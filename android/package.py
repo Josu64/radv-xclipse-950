@@ -2,7 +2,7 @@
 """Package a stripped driver as an adrenotools-style zip: meta.json, vulkan.radeon.so and the
 third-party notices (NOTICE.txt).
 
-usage: package.py <stripped vulkan.radeon.so> <output dir>
+usage: package.py <stripped vulkan.radeon.so> <output dir> [Android API level]
 """
 import json
 import os
@@ -46,9 +46,13 @@ def unstripped_sections(path):
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         sys.exit(__doc__)
-    lib, out_dir = sys.argv[1], sys.argv[2]
+    lib, out_dir = sys.argv[1:3]
+    api_level = sys.argv[3] if len(sys.argv) == 4 else '34'
+    if not re.fullmatch(r'[1-9][0-9]*', api_level):
+        sys.exit('error: invalid Android API level: %s' % api_level)
+    api_suffix = '' if api_level == '34' else '-api' + api_level
 
     leftovers = unstripped_sections(lib)
     if leftovers:
@@ -66,18 +70,18 @@ def main():
 
     meta = {
         'schemaVersion': 1,
-        'name': 'RADV Xclipse (Mesa %s%s)' % (mesa_version, suffix),
+        'name': 'RADV Xclipse (Mesa %s%s%s)' % (mesa_version, suffix, api_suffix),
         'description': 'RADV for Samsung Xclipse GPUs, based on Mesa %s.' % mesa_version,
         'author': 'JimVulkan',
         'packageVersion': count,
         'vendor': 'Mesa',
         'driverVersion': vulkan,
-        'minApi': 34,
+        'minApi': int(api_level),
         'libraryName': 'vulkan.radeon.so',
     }
 
     os.makedirs(out_dir, exist_ok=True)
-    zip_path = os.path.join(out_dir, 'radv-xclipse-%s%s.zip' % (mesa_version, suffix))
+    zip_path = os.path.join(out_dir, 'radv-xclipse-%s%s%s.zip' % (mesa_version, suffix, api_suffix))
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('meta.json', json.dumps(meta, indent=2) + '\n')
         z.write(lib, 'vulkan.radeon.so')

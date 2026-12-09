@@ -312,6 +312,13 @@ struct radv_shader_stage {
 
    unsigned char shader_blake3[BLAKE3_KEY_LEN];
 
+#ifdef __ANDROID__
+   unsigned mip_writer_trace_id;
+   nir_tex_instr *othay_r16_tex[4];
+   unsigned othay_r16_sites;
+   unsigned othay_r16_lowered;
+#endif
+
    nir_shader *nir;
    nir_shader *gs_copy_shader;
    nir_shader *internal_nir; /* meta shaders */
@@ -631,7 +638,10 @@ struct radv_compiler_info {
       /* Xclipse: filter single-level 3D textures of nearest-only formats in the shader
        * (radv_nir_lower_xclipse_filter.c, debug.radv_xclipse_filter3d). */
       uint32_t xclipse_filter3d : 1;
-      uint32_t padding : 19;
+      uint32_t xclipse_filter_emulation : 1;
+      uint32_t xclipse_othay_r16 : 1;
+      uint32_t xclipse_othay_r16_354 : 1;
+      uint32_t padding : 16;
 
       int32_t force_aniso;
 

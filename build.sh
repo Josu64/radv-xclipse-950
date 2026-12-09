@@ -1,13 +1,20 @@
 #!/bin/sh
-# Build the driver for Android (arm64, API 34) and package it into dist/.
+# Build the driver for Android (arm64) and package it into dist/.
 #
 # usage: ./build.sh [path-to-android-ndk]
 #   The NDK can also come from ANDROID_NDK_HOME or ANDROID_NDK_ROOT.
-#   BUILD_DIR overrides the build directory (default: build-android).
+#   ANDROID_API selects the minimum Android API level (default: 34).
+#   BUILD_DIR overrides build-android (API 34) or build-android-api<level>.
+#   DIST_DIR overrides the ZIP output directory (default: dist).
 # Requires: meson, ninja, python3 (mako, packaging), glslangValidator, and the NDK's llvm-strip.
 set -eu
 
 cd "$(dirname "$0")"
+
+API="${ANDROID_API:-34}"
+case "$API" in
+   *[!0-9]*|0*) echo "error: invalid Android API level: $API" >&2; exit 1 ;;
+esac
 
 NDK="${1:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
 if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
@@ -23,8 +30,9 @@ case "$(uname -s)" in
 esac
 
 BIN="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
-if [ ! -x "$BIN/aarch64-linux-android34-clang$WRAP" ] && [ ! -f "$BIN/aarch64-linux-android34-clang$WRAP" ]; then
-   echo "error: no API 34 arm64 compiler in $BIN" >&2
+if [ ! -f "$BIN/aarch64-linux-android${API}-clang$WRAP" ] ||
+   [ ! -f "$BIN/aarch64-linux-android${API}-clang++$WRAP" ]; then
+   echo "error: no API $API arm64 C/C++ compilers in $BIN" >&2
    exit 1
 fi
 
@@ -42,13 +50,17 @@ for tool in meson ninja "$PYTHON" glslangValidator; do
    fi
 done
 
-BUILD="${BUILD_DIR:-build-android}"
+DEFAULT_BUILD=build-android
+if [ "$API" != 34 ]; then
+   DEFAULT_BUILD="build-android-api$API"
+fi
+BUILD="${BUILD_DIR:-$DEFAULT_BUILD}"
 mkdir -p "$BUILD"
 
-cat > "$BUILD/cross.ini" <<EOF
+CROSS_CONFIG=$(cat <<EOF
 [binaries]
-c = '$BIN/aarch64-linux-android34-clang$WRAP'
-cpp = '$BIN/aarch64-linux-android34-clang++$WRAP'
+c = '$BIN/aarch64-linux-android${API}-clang$WRAP'
+cpp = '$BIN/aarch64-linux-android${API}-clang++$WRAP'
 ar = '$BIN/llvm-ar$EXE'
 strip = '$BIN/llvm-strip$EXE'
 
@@ -61,6 +73,13 @@ cpu_family = 'aarch64'
 cpu = 'aarch64'
 endian = 'little'
 EOF
+)
+
+if [ -f "$BUILD/build.ninja" ] &&
+   { [ ! -f "$BUILD/cross.ini" ] || [ "$(cat "$BUILD/cross.ini")" != "$CROSS_CONFIG" ]; }; then
+   echo "error: $BUILD was configured with a different toolchain; choose a fresh BUILD_DIR" >&2
+   exit 1
+fi
 
 # PGO: pgo/radv.profdata was trained on this exact source (Xclipse 920, probes and CTS subsets).
 # Built with ThinLTO as it was measured. NO_PGO=1 builds without both.
@@ -73,9 +92,10 @@ if [ -f pgo/radv.profdata ] && [ -z "${NO_PGO:-}" ]; then
 fi
 
 if [ ! -f "$BUILD/build.ninja" ]; then
+   printf '%s\n' "$CROSS_CONFIG" > "$BUILD/cross.ini"
    meson setup "$BUILD" --cross-file "$BUILD/cross.ini" \
       -Dbuildtype=debugoptimized -Db_ndebug=true \
-      -Dplatforms=android -Dplatform-sdk-version=34 -Dandroid-stub=true -Dandroid-strict=false \
+      -Dplatforms=android -Dplatform-sdk-version="$API" -Dandroid-stub=true -Dandroid-strict=false \
       -Dandroid-libbacktrace=disabled \
       -Dvulkan-drivers=amd -Dgallium-drivers= -Dvulkan-layers= -Dtools= \
       -Dllvm=disabled -Dzstd=disabled -Dlmsensors=disabled -Dperfetto=false \
@@ -87,6 +107,5 @@ fi
 
 ninja -C "$BUILD" src/amd/vulkan/libvulkan_radeon.so
 
-mkdir -p dist
 "$BIN/llvm-strip$EXE" -o "$BUILD/vulkan.radeon.so" "$BUILD/src/amd/vulkan/libvulkan_radeon.so"
-"$PYTHON" android/package.py "$BUILD/vulkan.radeon.so" dist
+"$PYTHON" android/package.py "$BUILD/vulkan.radeon.so" "${DIST_DIR:-dist}" "$API"

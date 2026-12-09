@@ -1268,6 +1268,9 @@ radv_device_init_compiler_info(struct radv_device *device)
          {
             /* Shader features */
             .use_llvm = pdev->use_llvm,
+            .xclipse_filter_emulation = pdev->xclipse_filter_emulation,
+            .xclipse_othay_r16 = pdev->xclipse_othay_r16,
+            .xclipse_othay_r16_354 = pdev->xclipse_othay_r16_354,
             .use_ngg = pdev->use_ngg,
             .use_ngg_culling = pdev->use_ngg_culling,
             .nggc_max_ps_params = nggc_max_ps_params,

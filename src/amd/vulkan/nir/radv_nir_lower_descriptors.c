@@ -14,6 +14,13 @@
 #include "radv_shader.h"
 #include "radv_shader_args.h"
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#include "util/u_atomic.h"
+#define XXH_INLINE_ALL
+#include "util/xxhash.h"
+#endif
+
 typedef struct {
    enum amd_gfx_level gfx_level;
    enum amd_gfx_level desc_gfx_level;
@@ -35,6 +42,13 @@ typedef struct {
    const struct radv_shader_args *args;
    const struct radv_shader_info *info;
    const struct radv_shader_layout *layout;
+#ifdef __ANDROID__
+   unsigned writer_trace_id;
+   unsigned writer_site_count;
+   nir_tex_instr *writer_sites[8];
+   uint64_t writer_module;
+   unsigned writer_scope_sites;
+#endif
 } lower_descriptors_state;
 
 static nir_def *
@@ -769,6 +783,18 @@ lower_descriptors_tex(nir_builder *b, lower_descriptors_state *state, nir_tex_in
       }
    }
 
+#ifdef __ANDROID__
+   if ((state->writer_trace_id || state->writer_scope_sites) && texture_deref_instr &&
+       (tex->op == nir_texop_txl || state->writer_module == UINT64_C(0x7df140079b6f5fc2))) {
+      nir_binding binding = nir_chase_binding(nir_src_for_ssa(&texture_deref_instr->def));
+      if (binding.success && binding.desc_set == 0 && binding.binding == 257) {
+         if (state->writer_site_count < ARRAY_SIZE(state->writer_sites))
+            state->writer_sites[state->writer_site_count] = tex;
+         state->writer_site_count++;
+      }
+   }
+#endif
+
    if (plane >= 0) {
       assert(tex->op != nir_texop_txf_ms && tex->op != nir_texop_samples_identical);
       assert(tex->sampler_dim != GLSL_SAMPLER_DIM_BUF);
@@ -863,6 +889,59 @@ lower_descriptors_instr(nir_builder *b, nir_instr *instr, void *_state)
    return false;
 }
 
+#ifdef __ANDROID__
+static uint64_t
+othay_module(const struct radv_shader_stage *stage)
+{
+   if (stage->stage != MESA_SHADER_FRAGMENT || !stage->spirv.data)
+      return 0;
+   /* Original Peanuts shaders 9a08f70c2775ebe7 and 378c49d3964651d7. */
+   const uint64_t expected = stage->spirv.size == 3328 ? UINT64_C(0x85068394c597928f) :
+                             stage->spirv.size == 4968 ? UINT64_C(0x7df140079b6f5fc2) : 0;
+   return expected && XXH64(stage->spirv.data, stage->spirv.size, 0) == expected ? expected : 0;
+}
+
+static unsigned
+next_mip_writer_trace_id(void)
+{
+   static unsigned count;
+   const unsigned id = p_atomic_inc_return(&count);
+   return id <= 32 ? id : 0;
+}
+
+static void
+log_mip_writer_mask(const lower_descriptors_state *state, const struct radv_shader_stage *stage,
+                    const struct radv_compiler_info *compiler_info)
+{
+   if (!state->writer_trace_id)
+      return;
+
+   char stage_hash[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(stage_hash, stage->shader_blake3);
+   __android_log_print(ANDROID_LOG_INFO, "ZFlip7MipWriter",
+                       "compile=%u module=%016" PRIx64 " stage_hash=%s binding=0:257 sites=%u "
+                       "optimization_disabled=%u filter_emu=%u othay_scope=%u",
+                       state->writer_trace_id, state->writer_module, stage_hash, state->writer_site_count,
+                       stage->key.optimisations_disabled, compiler_info->key.xclipse_filter_emulation, !!state->writer_scope_sites);
+
+   for (unsigned i = 0; i < MIN2(state->writer_site_count, ARRAY_SIZE(state->writer_sites)); ++i) {
+      nir_tex_instr *tex = state->writer_sites[i];
+      nir_def *image = nir_get_tex_src(tex, nir_tex_src_texture_handle);
+      nir_def *sampler = nir_get_tex_src(tex, nir_tex_src_sampler_handle);
+      nir_def *lod = nir_get_tex_src(tex, nir_tex_src_lod);
+      __android_log_print(ANDROID_LOG_INFO, "ZFlip7MipWriter",
+                          "compile=%u site=%u binding=0:257 op=%s mask=0x%x dim=%u array=%u coords=%u "
+                          "dest_bits=%u dest_components=%u srcs=%u image_dwords=%u sampler_dwords=%u lod_bits=%u "
+                          "image_nonuniform=%u sampler_nonuniform=%u shadow=%u sparse=%u lod_zero=%u",
+                          state->writer_trace_id, i, tex->op == nir_texop_txl ? "txl" : "other",
+                          nir_def_components_read(&tex->def), tex->sampler_dim,
+                          tex->is_array, tex->coord_components, tex->def.bit_size, tex->def.num_components,
+                          tex->num_srcs, image ? image->num_components : 0, sampler ? sampler->num_components : 0,
+                          lod ? lod->bit_size : 0, tex->texture_non_uniform, tex->sampler_non_uniform,
+                          tex->is_shadow, tex->is_sparse, lod && nir_src_is_zero(nir_src_for_ssa(lod)));
+   }
+}
+#endif
 /* Unclamped lambda (relative to the view base level) at the coordinates of tex. */
 static nir_def *
 xclipse_query_lambda(nir_builder *b, nir_tex_instr *tex)
@@ -1421,11 +1500,25 @@ xclipse_lower_minmax_instr(nir_builder *b, nir_instr *instr, void *data)
 
 bool
 radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *compiler_info,
-                           const struct radv_shader_stage *stage)
+                           struct radv_shader_stage *stage)
 {
    bool progress = false;
 
+#ifdef __ANDROID__
+   const char *trace = stage->stage == MESA_SHADER_FRAGMENT && (stage->spirv.size == 3328 || stage->spirv.size == 4968)
+                         ? getenv("RADV_XCLIPSE_MIP_WRITER_TRACE")
+                         : NULL;
+   const bool trace_requested = trace && !strcmp(trace, "1");
+   const uint64_t module = trace_requested || compiler_info->key.xclipse_othay_r16 ? othay_module(stage) : 0;
+   const unsigned scope_sites = module == UINT64_C(0x85068394c597928f) && compiler_info->key.xclipse_othay_r16 ? 1 :
+                                module == UINT64_C(0x7df140079b6f5fc2) && compiler_info->key.xclipse_othay_r16_354 ? 4 : 0;
+#endif
    lower_descriptors_state state = {
+#ifdef __ANDROID__
+      .writer_trace_id = module && trace_requested ? next_mip_writer_trace_id() : 0,
+      .writer_module = module,
+      .writer_scope_sites = scope_sites,
+#endif
       .gfx_level = compiler_info->ac->gfx_level,
       .desc_gfx_level = compiler_info->ac->desc_gfx_level,
       .address32_hi = compiler_info->hw.address32_hi,
@@ -1456,6 +1549,14 @@ radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *
    progress |= nir_shader_intrinsics_pass(shader, lower_descriptors_early_intrin, nir_metadata_control_flow, &state);
    progress |= nir_shader_instructions_pass(shader, lower_descriptors_instr, nir_metadata_control_flow, &state);
 
+#ifdef __ANDROID__
+   /* The emulation pass would see this mask immediately after descriptor lowering. */
+   stage->mip_writer_trace_id = state.writer_trace_id;
+   stage->othay_r16_sites = scope_sites == state.writer_site_count ? scope_sites : 0;
+   if (stage->othay_r16_sites)
+      memcpy(stage->othay_r16_tex, state.writer_sites, stage->othay_r16_sites * sizeof(stage->othay_r16_tex[0]));
+   log_mip_writer_mask(&state, stage, compiler_info);
+#endif
    if (state.xclipse_lower_min_lod)
       progress |= nir_shader_instructions_pass(shader, xclipse_lower_min_lod_instr, nir_metadata_none, NULL);
    if (state.gfx11_gather_offset)

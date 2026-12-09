@@ -512,6 +512,18 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
     * NGG culling.
     */
    NIR_PASS(_, stage->nir, radv_nir_lower_descriptors, compiler_info, stage);
+#ifdef __ANDROID__
+   stage->othay_r16_lowered = false;
+   if (stage->othay_r16_sites) {
+      bool lowered = false;
+      NIR_PASS(lowered, stage->nir, radv_nir_lower_xclipse_r16_filter, stage->othay_r16_tex, stage->othay_r16_sites);
+      stage->othay_r16_lowered = lowered ? stage->othay_r16_sites : 0;
+      stage->othay_r16_sites = 0;
+   }
+#endif
+   if (compiler_info->key.xclipse_filter_emulation &&
+       (stage->stage == MESA_SHADER_VERTEX || stage->stage == MESA_SHADER_FRAGMENT))
+      NIR_PASS(_, stage->nir, radv_nir_lower_xclipse_r16_filter, NULL, 0);
 
    if (compiler_info->hw.gfx11_isa)
       NIR_PASS(_, stage->nir, radv_nir_lower_xclipse_float_atomics);

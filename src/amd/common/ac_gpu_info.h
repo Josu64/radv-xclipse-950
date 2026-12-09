@@ -615,6 +615,7 @@ bool ac_xclipse_filter3d(void);
 #define AC_XCLIPSE_KILL_NEAREST    0x20
 #define AC_XCLIPSE_KILL_TEX16      0x40
 unsigned ac_xclipse_kill(void);
+bool ac_xclipse_filter_emulation(const struct radeon_info *info);
 int ac_get_gs_table_depth(enum amd_gfx_level gfx_level, enum radeon_family family);
 void ac_get_raster_config(const struct radeon_info *info, uint32_t *raster_config_p,
                           uint32_t *raster_config_1_p, uint32_t *se_tile_repeat_p);
