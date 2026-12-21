@@ -65,7 +65,6 @@ def main():
     vulkan = 'Vulkan %s.%s.%s' % (api.group(1), api.group(2), patch.group(1))
 
     commit = git('rev-parse', '--short', 'HEAD')
-    count = git('rev-list', '--count', 'HEAD') or '1'
     suffix = '-' + commit if commit else ''
 
     meta = {
@@ -73,7 +72,7 @@ def main():
         'name': 'RADV Xclipse 950 V82',
         'description': 'RADV for Samsung Xclipse GPUs, based on Mesa %s.' % mesa_version,
         'author': 'Josu64',
-        'packageVersion': count,
+        'packageVersion': '82',
         'vendor': 'Mesa',
         'driverVersion': vulkan,
         'minApi': int(api_level),
