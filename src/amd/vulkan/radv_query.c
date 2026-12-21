@@ -342,6 +342,23 @@ build_occlusion_query_shader(uint64_t enabled_rb_mask, uint32_t max_render_backe
    return b.shader;
 }
 
+#ifdef __ANDROID__
+static bool
+radv_query_boundary153(struct radv_cmd_buffer *cb, bool ending, bool precise, bool dump950)
+{
+   struct radv_rendering_state *r = &cb->state.render;
+   const bool supported = dump950 && cb->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+                          r->active && r->depth153 && !r->view_mask && r->layer_count == 1 &&
+                          !(r->flags & (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT)) &&
+                          !cb->state.inherited_occlusion_queries &&
+                          cb->state.active_occlusion_queries == (ending ? 0 : 1);
+   const bool before = r->pending153;
+   const bool wait = supported && !ending && before;
+   r->pending153 = supported && ending && precise;
+   return wait;
+}
+#endif
+
 static void
 radv_begin_occlusion_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va, VkQueryControlFlags flags)
 {
@@ -373,6 +390,17 @@ radv_begin_occlusion_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va, VkQu
       }
    }
 
+#ifdef __ANDROID__
+   if (radv_query_boundary153(cmd_buffer, false, flags & VK_QUERY_CONTROL_PRECISE_BIT,
+                              pdev->info.xclipse_model == AC_XCLIPSE_950 &&
+                              radv_occlusion_uses_pixel_pipe_stat_dump(&pdev->info))) {
+      /* Keep the release, wait and following dump in a single reservation. */
+      radeon_check_space(device->ws, cs->b, 256);
+      cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_BOTTOM_OF_PIPE;
+      radv_emit_cache_flush(cmd_buffer, false);
+      radeon_check_space(device->ws, cs->b, 11);
+   }
+#endif
    radv_emit_event_write(&pdev->info, cmd_buffer->cs, RADV_EVENT_WRITE_OCCLUSION_QUERY, va);
 }
 
@@ -393,6 +421,9 @@ radv_end_occlusion_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va)
 
    radeon_check_space(device->ws, cs->b, 14);
 
+#ifdef __ANDROID__
+   const bool precise153 = cmd_buffer->state.perfect_occlusion_queries_enabled;
+#endif
    cmd_buffer->state.active_occlusion_queries--;
    if (cmd_buffer->state.active_occlusion_queries == 0) {
       /* Reset the perfect occlusion queries hint now that no
@@ -404,6 +435,10 @@ radv_end_occlusion_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va)
    }
 
    radv_emit_event_write(&pdev->info, cmd_buffer->cs, RADV_EVENT_WRITE_OCCLUSION_QUERY, va + 8);
+#ifdef __ANDROID__
+   radv_query_boundary153(cmd_buffer, true, precise153, pdev->info.xclipse_model == AC_XCLIPSE_950 &&
+                                                       radv_occlusion_uses_pixel_pipe_stat_dump(&pdev->info));
+#endif
 }
 
 static void
@@ -2007,8 +2042,9 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
    char *data = pData;
    VkResult result = VK_SUCCESS;
 
-   if (vk_device_is_lost(&device->vk))
+   if (vk_device_is_lost(&device->vk)) {
       return VK_ERROR_DEVICE_LOST;
+   }
 
    for (unsigned query_idx = 0; query_idx < queryCount; ++query_idx, data += stride) {
       char *dest = data;
@@ -2060,8 +2096,9 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
          for (int i = 0; i < db_count; ++i) {
             uint64_t start, end;
 
-            if (!(enabled_rb_mask & (1ull << i)))
+            if (!(enabled_rb_mask & (1ull << i))) {
                continue;
+            }
 
             do {
                start = p_atomic_read(&src64[2 * i].value);
@@ -2629,12 +2666,29 @@ emit_end_query(struct radv_cmd_buffer *cmd_buffer, struct radv_query_pool *pool,
       get_query_flush_bits(radv_device_physical(radv_cmd_buffer_device(cmd_buffer)), query_type);
 }
 
+#ifdef __ANDROID__
+static void
+radv_track_query209(struct radv_cmd_buffer *cb, struct radv_query_pool *pool, unsigned query, unsigned index,
+                    bool begin, VkQueryControlFlags flags)
+{
+   struct radv_cmd_state *s = &cb->state;
+   struct radv_writer202 *w = &s->render.writer202;
+   const bool eligible = s->render.active && !s->render.view_mask && !s->meta.inside_meta_op &&
+                         pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION && !index &&
+                         (!begin || flags == VK_QUERY_CONTROL_PRECISE_BIT);
+   radv_writer_interval209(w, begin, pool, query, s->active_occlusion_queries, eligible);
+}
+#endif
+
 VKAPI_ATTR void VKAPI_CALL
 radv_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query,
                              VkQueryControlFlags flags, uint32_t index)
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(radv_query_pool, pool, queryPool);
+#ifdef __ANDROID__
+   radv_track_query209(cmd_buffer, pool, query, index, true, flags);
+#endif
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
    uint64_t va = radv_buffer_get_va(pool->bo);
@@ -2664,6 +2718,9 @@ radv_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(radv_query_pool, pool, queryPool);
+#ifdef __ANDROID__
+   radv_track_query209(cmd_buffer, pool, query, index, false, 0);
+#endif
    uint64_t va = radv_buffer_get_va(pool->bo);
    uint64_t avail_va = va + pool->availability_offset + 4 * query;
    va += pool->stride * query;

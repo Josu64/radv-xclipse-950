@@ -120,15 +120,14 @@ struct filter_sample {
 };
 
 static bool
-filter_sample_info(nir_tex_instr *tex, bool fragment, bool red_only, struct filter_sample *sample)
+filter_sample_info(nir_tex_instr *tex, bool fragment, struct filter_sample *sample)
 {
    const bool implicit = tex->op == nir_texop_tex && fragment;
    const bool array = tex->is_array;
    if ((!implicit && tex->op != nir_texop_txl) || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
        (!array && !fragment) ||
        tex->is_shadow || tex->is_sparse || tex->texture_non_uniform || tex->sampler_non_uniform ||
-       tex->num_srcs != (implicit ? 3 : 4) || tex->dest_type != nir_type_float32 || tex->def.num_components != 4 ||
-       (red_only && array && nir_def_components_read(&tex->def) != BITFIELD_BIT(0)))
+       tex->num_srcs != (implicit ? 3 : 4) || tex->dest_type != nir_type_float32 || tex->def.num_components != 4)
       return false;
 
    nir_def *image = nir_get_tex_src(tex, nir_tex_src_texture_handle);
@@ -144,29 +143,16 @@ filter_sample_info(nir_tex_instr *tex, bool fragment, bool red_only, struct filt
    return true;
 }
 
-struct filter_selection {
-   nir_tex_instr *const *sites;
-   unsigned count;
-};
-
 static bool
 lower_sample(nir_builder *b, nir_tex_instr *tex, void *data)
 {
-   const struct filter_selection *selection = data;
-   if (selection->count) {
-      unsigned i = 0;
-      while (i < selection->count && selection->sites[i] != tex)
-         ++i;
-      if (i == selection->count)
-         return false;
-   }
    struct filter_sample sample;
-   if (!filter_sample_info(tex, b->shader->info.stage == MESA_SHADER_FRAGMENT, selection->count > 0, &sample))
+   if (!filter_sample_info(tex, b->shader->info.stage == MESA_SHADER_FRAGMENT, &sample))
       return false;
 
    nir_def *image = sample.image, *sampler = sample.sampler, *coord = sample.coord, *requested = sample.requested;
    const bool array = tex->is_array, implicit = sample.implicit;
-   const bool mixed_array_filters = array && !selection->count;
+   const bool mixed_array_filters = array;
    b->cursor = nir_before_instr(&tex->instr);
    /* Derivatives are evaluated in the sample's original control flow. The
     * descriptor-derived predicate is uniform for the supported handles. */
@@ -227,14 +213,20 @@ lower_sample(nir_builder *b, nir_tex_instr *tex, void *data)
       eligible = nir_iand(b, eligible, nir_ine_imm(b, border, V_008F3C_SQ_TEX_BORDER_COLOR_REGISTER));
       eligible = nir_iand(b, eligible, nir_ior(b, trilinear, point));
    } else {
-      /* A single-level edge-clamped tile has no border contribution and its
-       * identity-swizzled R16 result always substitutes G/B=0 and A=1. */
+      /* Both mip modes select level zero. Keep opaque border addressing on
+       * the gather so each outside tap contributes before interpolation.
+       * Transparent and custom borders may change alpha, which we synthesize. */
       const uint32_t levels_mask = ~(C_00A00C_BASE_LEVEL & C_00A00C_LAST_LEVEL_GFX10);
       eligible = nir_iand(b, eligible, nir_ieq_imm(b, nir_iand_imm(b, word3, levels_mask), 0));
-      eligible = nir_iand(b, eligible, nir_ieq_imm(b, address_x, V_008F30_SQ_TEX_CLAMP_LAST_TEXEL));
-      eligible = nir_iand(b, eligible, nir_ieq_imm(b, address_y, V_008F30_SQ_TEX_CLAMP_LAST_TEXEL));
+      nir_def *opaque = nir_ior(b, nir_ieq_imm(b, border, V_008F3C_SQ_TEX_BORDER_COLOR_OPAQUE_WHITE),
+                                nir_ieq_imm(b, border, V_008F3C_SQ_TEX_BORDER_COLOR_OPAQUE_BLACK));
+      nir_def *edge = nir_iand(b, nir_ieq_imm(b, address_x, V_008F30_SQ_TEX_CLAMP_LAST_TEXEL),
+                               nir_ieq_imm(b, address_y, V_008F30_SQ_TEX_CLAMP_LAST_TEXEL));
+      nir_def *border_xy = nir_iand(b, nir_ieq_imm(b, address_x, V_008F30_SQ_TEX_CLAMP_BORDER),
+                                    nir_ieq_imm(b, address_y, V_008F30_SQ_TEX_CLAMP_BORDER));
+      eligible = nir_iand(b, eligible, nir_ior(b, edge, nir_iand(b, opaque, border_xy)));
       eligible = nir_iand(b, eligible, nir_ieq_imm(b, field(b, sampler0, ~C_008F30_MAX_ANISO_RATIO), 0));
-      eligible = nir_iand(b, eligible, point);
+      eligible = nir_iand(b, eligible, nir_ior(b, point, trilinear));
    }
    eligible = nir_iand(b, eligible, nir_ieq_imm(b, nir_iand_imm(b, nir_channel(b, image, 5),
                                                                ~C_00A014_MIN_LOD_LO_GFX11), 0));
@@ -290,18 +282,7 @@ lower_sample(nir_builder *b, nir_tex_instr *tex, void *data)
 }
 
 bool
-radv_nir_lower_xclipse_r16_filter(nir_shader *shader, nir_tex_instr *const *only, unsigned count)
+radv_nir_lower_xclipse_r16_filter(nir_shader *shader)
 {
-   /* The terrain pass must lower every selected site before the app can use
-    * the original sampler. Validate the group before rewriting any NIR. */
-   if (count > 1) {
-      for (unsigned i = 0; i < count; ++i) {
-         struct filter_sample sample;
-         if (!only[i]->is_array || !filter_sample_info(only[i], true, true, &sample) ||
-             sample.implicit || !nir_src_is_zero(nir_src_for_ssa(sample.requested)))
-            return false;
-      }
-   }
-   struct filter_selection selection = { only, count };
-   return nir_shader_tex_pass(shader, lower_sample, nir_metadata_none, &selection);
+   return nir_shader_tex_pass(shader, lower_sample, nir_metadata_none, NULL);
 }

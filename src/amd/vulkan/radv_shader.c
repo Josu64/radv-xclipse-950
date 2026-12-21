@@ -31,7 +31,6 @@
 #include "tools/radv_debug_nir.h"
 #include "util/memstream.h"
 #include "util/mesa-blake3.h"
-#include "radv_mip_writer_trace.h"
 #include "util/streaming-load-memcpy.h"
 #include "util/u_atomic.h"
 #include "ac_shader_util.h"
@@ -4205,11 +4204,6 @@ radv_shader_nir_to_asm(const struct radv_compiler_info *compiler_info, struct ra
       free(binary);
       return NULL;
    }
-
-#ifdef __ANDROID__
-   if (pl_stage->mip_writer_trace_id)
-      radv_mip_writer_trace_binary(pl_stage->mip_writer_trace_id, binary, gfx_state, pl_stage->othay_r16_lowered);
-#endif
 
    return binary;
 }

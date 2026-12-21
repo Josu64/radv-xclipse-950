@@ -22,6 +22,9 @@
 #include "radv_physical_device.h"
 #include "radv_pipeline_graphics.h"
 #include "radv_video.h"
+#ifdef __ANDROID__
+#include "radv_writer202.h"
+#endif
 
 extern const struct vk_command_buffer_ops radv_cmd_buffer_ops;
 
@@ -181,7 +184,21 @@ struct radv_attachment {
    VkImageLayout stencil_resolve_layout;
 };
 
+#ifdef __ANDROID__
+#include "radv_feedback139.h"
+#endif
+
 struct radv_rendering_state {
+#ifdef __ANDROID__
+   struct radv_history139 history139;
+   unsigned policy139;
+   uint32_t instance127;
+   struct radv_writer202 writer202;
+   struct radv_reload_key scope218;
+   bool protected256;
+   bool rg8_compressed;
+   bool depth153, pending153;
+#endif
    bool active;
    bool has_image_views;
    VkRenderingFlags flags;
@@ -296,6 +313,9 @@ struct radv_cond_render_state {
 };
 
 struct radv_cmd_state {
+#ifdef __ANDROID__
+   uint64_t effective127;
+#endif
    uint64_t dirty;
    uint64_t dirty_dynamic;
 
@@ -503,6 +523,13 @@ struct radv_cmd_buffer_queue_state {
 
 struct radv_cmd_buffer {
    struct vk_command_buffer vk;
+
+#ifdef __ANDROID__
+   uint32_t next_render127;
+   struct radv_reload72 reload72;
+   const struct radv_image *expansion_target;
+   bool expansion_recorded;
+#endif
 
    struct {
       struct u_trace *trace;

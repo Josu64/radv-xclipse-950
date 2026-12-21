@@ -47,6 +47,7 @@ struct radv_image {
 
    unsigned queue_family_mask;
    bool exclusive;
+   bool feedback_dcc135;
    bool dcc_sign_reinterpret;
    bool support_comp_to_single;
 

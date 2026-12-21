@@ -65,15 +65,14 @@ def main():
     vulkan = 'Vulkan %s.%s.%s' % (api.group(1), api.group(2), patch.group(1))
 
     commit = git('rev-parse', '--short', 'HEAD')
-    count = git('rev-list', '--count', 'HEAD') or '1'
     suffix = '-' + commit if commit else ''
 
     meta = {
         'schemaVersion': 1,
-        'name': 'RADV Xclipse (Mesa %s%s%s)' % (mesa_version, suffix, api_suffix),
+        'name': 'RADV Xclipse 950 V82',
         'description': 'RADV for Samsung Xclipse GPUs, based on Mesa %s.' % mesa_version,
-        'author': 'JimVulkan',
-        'packageVersion': count,
+        'author': 'Josu64',
+        'packageVersion': '82',
         'vendor': 'Mesa',
         'driverVersion': vulkan,
         'minApi': int(api_level),
@@ -81,7 +80,7 @@ def main():
     }
 
     os.makedirs(out_dir, exist_ok=True)
-    zip_path = os.path.join(out_dir, 'radv-xclipse-%s%s%s.zip' % (mesa_version, suffix, api_suffix))
+    zip_path = os.path.join(out_dir, 'radv-xclipse-950-V82-%s%s%s.zip' % (mesa_version, suffix, api_suffix))
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('meta.json', json.dumps(meta, indent=2) + '\n')
         z.write(lib, 'vulkan.radeon.so')
