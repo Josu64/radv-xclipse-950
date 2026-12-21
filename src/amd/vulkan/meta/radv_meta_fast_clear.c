@@ -305,6 +305,11 @@ radv_process_color_image_layer(struct radv_cmd_buffer *cmd_buffer, struct radv_i
                                                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT, 0, image, range);
 
    radv_CmdDraw(radv_cmd_buffer_to_handle(cmd_buffer), 3, 1, 0, 0);
+#ifdef __ANDROID__
+   if (cmd_buffer->expansion_target)
+      cmd_buffer->expansion_recorded = image == cmd_buffer->expansion_target && op == DCC_DECOMPRESS &&
+                                       !cmd_buffer->state.cond_render.enabled && !vk_command_buffer_has_error(&cmd_buffer->vk);
+#endif
 
    if (op == FMASK_DECOMPRESS || op == DCC_DECOMPRESS) {
       /* On GFX6-8, the CB FMASK cache writes corrupted data if cache lines are flushed after their

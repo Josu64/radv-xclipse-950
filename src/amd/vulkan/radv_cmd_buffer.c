@@ -27,6 +27,7 @@
 #include "radv_event.h"
 #include "radv_pipeline_layout.h"
 #include "radv_pipeline_rt.h"
+#include "radv_query.h"
 #include "radv_radeon_winsys.h"
 #include "radv_sdma.h"
 #include "radv_shader.h"
@@ -1470,6 +1471,9 @@ radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, UNUSED VkCommandB
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
    vk_command_buffer_reset(&cmd_buffer->vk);
+#ifdef __ANDROID__
+   radv_reload_forget(&cmd_buffer->reload72);
+#endif
 
    if (cmd_buffer->utrace.trace) {
       u_trace_fini(cmd_buffer->utrace.trace);
@@ -5235,6 +5239,10 @@ radv_gfx11_emit_fb_color_state(struct radv_cmd_buffer *cmd_buffer, int index, co
    }
 }
 
+#ifdef __ANDROID__
+#include "radv_scope218.h"
+#endif
+
 static void
 radv_gfx6_emit_fb_color_state(struct radv_cmd_buffer *cmd_buffer, int index, const struct radv_color_buffer_info *cb,
                               struct radv_image_view *iview, VkImageLayout layout)
@@ -5249,6 +5257,21 @@ radv_gfx6_emit_fb_color_state(struct radv_cmd_buffer *cmd_buffer, int index, con
                                    radv_image_queue_family_mask(image, cmd_buffer->qf))) {
       cb_color_info &= C_028C70_DCC_ENABLE;
    }
+
+#ifdef __ANDROID__
+   /* Synchronization history needs the pre-expansion attachment state. */
+   const bool original218 = G_028C70_DCC_ENABLE(cb_color_info);
+   const struct radv_rendering_state *pass256 = &cmd_buffer->state.render;
+   if (pass256->protected256 && !cmd_buffer->state.meta.inside_meta_op && index >= 1 && index <= 4 &&
+       pass256->color_att[index].iview == iview && layout == VK_IMAGE_LAYOUT_GENERAL)
+      cb_color_info &= C_028C70_DCC_ENABLE;
+   if (original218 && !cmd_buffer->state.meta.inside_meta_op &&
+       radv_bind218(cmd_buffer->state.render.scope218, index, image, iview,
+                    image->bindings[0].bo, image->bindings[0].addr, layout))
+      cb_color_info &= C_028C70_DCC_ENABLE;
+   if (!index && !cmd_buffer->state.meta.inside_meta_op)
+      cmd_buffer->state.render.rg8_compressed = original218 && iview->vk.format == VK_FORMAT_R8G8_UNORM;
+#endif
 
    const enum radv_fmask_compression fmask_comp =
       radv_layout_fmask_compression(device, image, layout, radv_image_queue_family_mask(image, cmd_buffer->qf));
@@ -5387,6 +5410,12 @@ radv_gfx6_emit_fb_color_state(struct radv_cmd_buffer *cmd_buffer, int index, con
 
    radeon_end();
 
+#ifdef __ANDROID__
+   if (unlikely(cmd_buffer->state.render.policy139)) {
+      struct radv_history139 *h = &cmd_buffer->state.render.history139;
+      radv_139_bind(h, index, iview, original218);
+   }
+#endif
    if (G_028C70_DCC_ENABLE(cb_color_info)) {
       /* Drawing with DCC enabled also compresses colorbuffers. */
       VkImageSubresourceRange range = vk_image_view_subresource_range(&iview->vk);
@@ -8898,6 +8927,12 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
    VkResult result = VK_SUCCESS;
 
    vk_command_buffer_begin(&cmd_buffer->vk, pBeginInfo);
+#ifdef __ANDROID__
+   cmd_buffer->next_render127 = 0;
+   radv_reload_forget(&cmd_buffer->reload72);
+   cmd_buffer->expansion_target = NULL;
+   cmd_buffer->state.render.pending153 = false;
+#endif
 
    if (cmd_buffer->qf == RADV_QUEUE_SPARSE)
       return result;
@@ -9607,6 +9642,11 @@ radv_CmdPushDescriptorSetWithTemplate2KHR(
    radv_flush_push_descriptors(cmd_buffer, descriptors_state);
 }
 
+#ifdef __ANDROID__
+#include "radv_xclipse_sync.h"
+#include "radv_xclipse_feedback.h"
+#endif
+
 VKAPI_ATTR void VKAPI_CALL
 radv_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *pPushConstantsInfo)
 {
@@ -9626,6 +9666,9 @@ VKAPI_ATTR VkResult VKAPI_CALL
 radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+#ifdef __ANDROID__
+   radv_reload_forget(&cmd_buffer->reload72);
+#endif
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    ASSERTED const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
@@ -9697,7 +9740,8 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
    if (result != VK_SUCCESS)
       return vk_error(cmd_buffer, result);
 
-   return vk_command_buffer_end(&cmd_buffer->vk);
+   result = vk_command_buffer_end(&cmd_buffer->vk);
+   return result;
 }
 
 static void
@@ -11292,6 +11336,10 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
 
    assert(commandBufferCount > 0);
 
+#ifdef __ANDROID__
+   radv_writer_cancel(&primary->state.render.writer202);
+   radv_reload_forget(&primary->reload72);
+#endif
    /* A secondary may leave other push constant values in the user SGPRs. */
    primary->push_constant_clean_stages = 0;
 
@@ -11727,6 +11775,59 @@ radv_cmd_buffer_replicate_msrtss_rendering(struct radv_cmd_buffer *cmd_buffer, c
    radv_meta_end(cmd_buffer);
 }
 
+#ifdef __ANDROID__
+#include "radv_reload72_record.h"
+
+static bool
+radv_writer_supported(struct radv_cmd_buffer *cb)
+{
+   const struct radv_cmd_state *s = &cb->state;
+   return !s->meta.inside_meta_op && !s->active_occlusion_queries && !s->active_pipeline_queries &&
+          !s->active_emulated_pipeline_queries && !s->active_pipeline_ace_queries && !s->active_prims_gen_queries &&
+          !s->active_prims_xfb_queries && !s->active_emulated_prims_gen_queries && !s->active_emulated_prims_xfb_queries &&
+          !s->streamout.streamout_enabled && s->cond_render.type == -1 && !s->cond_render.suspended &&
+          !s->cond_render.enabled && !cb->gang.cs && !vk_command_buffer_has_error(&cb->vk);
+}
+
+static unsigned
+radv_blocks203(struct radv_cmd_buffer *cb)
+{
+   const struct radv_cmd_state *s = &cb->state;
+   return s->meta.inside_meta_op | (!!s->active_occlusion_queries << 1) |
+          (!!(s->active_pipeline_queries || s->active_emulated_pipeline_queries || s->active_pipeline_ace_queries) << 2) |
+          (!!(s->active_prims_gen_queries || s->active_prims_xfb_queries || s->active_emulated_prims_gen_queries ||
+              s->active_emulated_prims_xfb_queries) << 3) |
+          (s->streamout.streamout_enabled << 4) | ((s->cond_render.type != -1) << 5) |
+          (s->cond_render.suspended << 6) | (s->cond_render.enabled << 7) | (!!cb->gang.cs << 8) |
+          (!!vk_command_buffer_has_error(&cb->vk) << 9);
+}
+
+static struct radv_image_view *
+radv_writer_finish(struct radv_cmd_buffer *cb, struct radv_writer202 *w)
+{
+   struct radv_rendering_state *r = &cb->state.render;
+   if (!w->key.bit || !r->active || !radv_writer_supported(cb))
+      return NULL;
+   const unsigned slot = ffs(w->key.bit) - 1;
+   struct radv_image_view *v = slot < r->color_att_count ? r->color_att[slot].iview : NULL;
+   if (!v)
+      return NULL;
+   struct radv_image *image = v->image;
+   const struct radv_reload_key current = {image, v, image->bindings[0].bo, image->bindings[0].addr, 1u << slot};
+   return radv_writer_take(w, current, r->color_att[slot].layout == VK_IMAGE_LAYOUT_GENERAL) ? v : NULL;
+}
+
+static void
+radv_writer_expand(struct radv_cmd_buffer *cb, struct radv_image_view *v)
+{
+   if (cb->state.render.active || cb->reload72.pending || !radv_writer_supported(cb))
+      return;
+   radv_meta_begin(cb);
+   radv_reload_expand(cb, v);
+   radv_meta_end(cb);
+}
+#endif
+
 static void
 radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRenderingInfo *pRenderingInfo)
 {
@@ -11763,6 +11864,11 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
    if (cmd_buffer->vk.render_pass)
       radv_describe_barrier_start(cmd_buffer, RGP_BARRIER_EXTERNAL_RENDER_PASS_SYNC);
 
+#ifdef __ANDROID__
+   const bool supported256 = radv_writer_supported(cmd_buffer);
+   const bool supported226 = !cmd_buffer->next_render127 && supported256;
+   bool fresh226 = false;
+#endif
    bool inside_meta_op = cmd_buffer->state.meta.inside_meta_op;
    if (!inside_meta_op)
       radv_meta_begin(cmd_buffer);
@@ -11770,6 +11876,14 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
    const struct VkMultisampledRenderToSingleSampledInfoEXT *msrtss_info =
       vk_find_struct_const(pRenderingInfo->pNext, MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
    const bool msrtss = msrtss_info ? msrtss_info->multisampledRenderToSingleSampledEnable : false;
+#ifdef __ANDROID__
+   bool expand72 = false;
+   if (!inside_meta_op) {
+      const struct radv_reload_key key = radv_reload_candidate(cmd_buffer, pRenderingInfo, msrtss);
+      expand72 = radv_reload_begin(&cmd_buffer->reload72, key, cs->b->buf, cs->b->cdw);
+      fresh226 = radv_fresh226(pRenderingInfo, cmd_buffer->next_render127, expand72, supported226, key);
+   }
+#endif
 
    uint32_t color_samples = 0, ds_samples = 0;
    struct radv_attachment color_att[MAX_RTS];
@@ -12022,8 +12136,32 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
       }
    }
 
+#ifdef __ANDROID__
+   const bool protected256 = (expand72 || fresh226) && supported256 &&
+                             radv_protect256(cmd_buffer, pRenderingInfo, color_att);
+   bool expanded = false;
+   if ((expand72 || fresh226) && cmd_buffer->reload72.key.bit && !vk_command_buffer_has_error(&cmd_buffer->vk)) {
+      const unsigned slot = ffs(cmd_buffer->reload72.key.bit) - 1;
+      expanded = radv_reload_expand(cmd_buffer, color_att[slot].iview);
+   }
+#endif
+
    if (!inside_meta_op)
       radv_meta_end(cmd_buffer);
+
+#ifdef __ANDROID__
+   if (expand72 || fresh226) {
+      const struct radv_meta_saved_state *saved = &cmd_buffer->state.meta;
+      const struct radv_cmd_state *s = &cmd_buffer->state;
+      if (!(saved->flags & RADV_META_SAVE_GRAPHICS_PIPELINE) || saved->inside_meta_op || s->render.active ||
+          s->active_occlusion_queries != saved->active_occlusion_queries ||
+          (saved->old_graphics_pipeline && s->graphics_pipeline != saved->old_graphics_pipeline) ||
+          s->dynamic.color_write_mask != saved->dynamic.color_write_mask ||
+          s->dynamic.color_write_enable != saved->dynamic.color_write_enable ||
+          s->dynamic.feedback_loop_aspects != saved->dynamic.feedback_loop_aspects)
+         expanded = false;
+   }
+#endif
 
    if (cmd_buffer->vk.render_pass)
       radv_describe_barrier_end(cmd_buffer);
@@ -12039,6 +12177,35 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
    struct radv_rendering_state *render = &cmd_buffer->state.render;
    render->active = true;
    render->has_image_views = true;
+#ifdef __ANDROID__
+   /* New diagnostic scope even when recording resumes a suspended render. */
+   /* Framebuffer emission precedes the first push marker. */
+   render->instance127 = ++cmd_buffer->next_render127;
+   if (fresh226 && radv_writer_supported(cmd_buffer)) {
+      render->scope218 = radv_scope218(cmd_buffer->reload72.key, expanded,
+                                       pRenderingInfo->colorAttachmentCount, true);
+   }
+   if (expand72 && radv_writer_supported(cmd_buffer)) {
+      bool clean = true;
+      for (unsigned i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+         const VkRenderingAttachmentInfo *a = &pRenderingInfo->pColorAttachments[i];
+         clean &= !a->imageView || a->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR;
+      }
+      const VkRenderingAttachmentInfo *ds[] = {pRenderingInfo->pDepthAttachment, pRenderingInfo->pStencilAttachment};
+      for (unsigned i = 0; i < 2; i++)
+         clean &= !ds[i] || !ds[i]->imageView || ds[i]->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR;
+      radv_writer_start(&render->writer202, cmd_buffer->reload72.key, expanded, clean);
+      render->writer202.instance = render->instance127;
+      render->scope218 = radv_scope218(render->writer202.key, expanded, pRenderingInfo->colorAttachmentCount,
+                                       pRenderingInfo->pDepthAttachment && pRenderingInfo->pDepthAttachment->imageView);
+   }
+   render->protected256 = protected256 && render->scope218.bit == (1u << 7);
+   render->rg8_compressed = false;
+   render->history139 = (struct radv_history139){0};
+   render->policy139 = pdev->info.xclipse_model == AC_XCLIPSE_950 ? 'A' : 0;
+   /* reset_rendering clears pending153 on both sides of the pass. */
+   render->depth153 = pRenderingInfo->pDepthAttachment && pRenderingInfo->pDepthAttachment->imageView;
+#endif
    render->flags = pRenderingInfo->flags;
    render->area = pRenderingInfo->renderArea;
    render->view_mask = pRenderingInfo->viewMask;
@@ -12124,6 +12291,7 @@ radv_cmd_buffer_end_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRender
 {
    const struct radv_rendering_state *render = &cmd_buffer->state.render;
    bool need_resolve = false;
+
 
    radv_mark_noncoherent_rb(cmd_buffer);
 
@@ -12258,7 +12426,17 @@ radv_CmdEndRendering2KHR(VkCommandBuffer commandBuffer, const VkRenderingEndInfo
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
 
+#ifdef __ANDROID__
+   struct radv_image_view *writer = radv_writer_finish(cmd_buffer, &cmd_buffer->state.render.writer202);
+#endif
    radv_cmd_buffer_end_rendering(cmd_buffer, pRenderingEndInfo);
+#ifdef __ANDROID__
+   if (!cmd_buffer->state.meta.inside_meta_op) {
+      radv_reload_end(&cmd_buffer->reload72, cmd_buffer->cs->b->buf, cmd_buffer->cs->b->cdw);
+      if (writer)
+         radv_writer_expand(cmd_buffer, writer);
+   }
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -15270,6 +15448,68 @@ radv_bind_graphics_shaders(struct radv_cmd_buffer *cmd_buffer)
    }
 }
 
+#ifdef __ANDROID__
+/* A feedback declaration may cover more than one attachment. Conservatively
+ * synchronize potential RG8 reads without inspecting bound descriptors.
+ * Never preempt automatic RM for a simultaneous R32 writer. */
+static bool
+radv_rg8_feedback(const struct radv_cmd_state *s)
+{
+   const struct radv_rendering_state *r = &s->render;
+   const struct radv_dynamic_state *d = &s->dynamic;
+   const unsigned writes = d->color_write_enable & d->color_write_mask & s->cb_shader_mask;
+   if (!(writes & 3) || !(d->feedback_loop_aspects & VK_IMAGE_ASPECT_COLOR_BIT) ||
+       d->vk.rs.rasterizer_discard_enable || !r->color_att_count || r->color_att_count > 8)
+      return false;
+
+   const struct radv_attachment *a = &r->color_att[0];
+   const struct radv_image_view *v = a->iview;
+   if (!v || v->vk.format != VK_FORMAT_R8G8_UNORM || a->layout != VK_IMAGE_LAYOUT_GENERAL ||
+       !r->rg8_compressed)
+      return false;
+
+   const struct radv_image *image = v->image;
+   if (image->vk.format != VK_FORMAT_R8G8_UNORM || image->vk.samples != 1 || image->vk.mip_levels != 1 ||
+       image->vk.array_layers != 1 || image->vk.extent.depth != 1 || !radv_image_has_dcc(image))
+      return false;
+
+   /* sync_rg8 preempts automatic RM. Keep mixed R32 writers on that path. */
+   bool bound = false;
+   for (unsigned i = 1; i < r->color_att_count; ++i) {
+      const struct radv_image_view *other = r->color_att[i].iview;
+      if (other && other->vk.format == VK_FORMAT_R32_SFLOAT) {
+         if (writes & (1u << (4 * i)))
+            return false;
+         bound = true;
+      }
+   }
+
+   return bound;
+}
+
+static bool
+radv_rg8_feedback_legacy(const struct radv_cmd_state *s, enum ac_xclipse_model model)
+{
+   if (model != AC_XCLIPSE_950 || !(s->dynamic.feedback_loop_aspects & VK_IMAGE_ASPECT_COLOR_BIT) ||
+       !(s->dynamic.color_write_mask & 0xf) || s->render.color_att_count < 8 || !s->render.color_att[7].iview)
+      return false;
+
+   const struct radv_attachment *a = &s->render.color_att[0];
+   const struct radv_image_view *v = a->iview;
+   if (!v || a->layout != VK_IMAGE_LAYOUT_GENERAL || v->vk.format != VK_FORMAT_R8G8_UNORM ||
+       v->vk.base_mip_level || v->vk.base_array_layer)
+      return false;
+
+   const struct radv_image *image = v->image;
+   const VkExtent3D extent = image->vk.extent;
+   return image->vk.format == VK_FORMAT_R8G8_UNORM && image->vk.samples == 1 && image->vk.mip_levels == 1 &&
+          image->vk.array_layers == 1 && extent.depth == 1 &&
+          ((extent.width == 1280 && extent.height == 720) || (extent.width == 1440 && extent.height == 810)) &&
+          radv_image_has_dcc(image);
+}
+
+#endif
+
 /* MUST inline this function to avoid massive perf loss in drawoverhead */
 ALWAYS_INLINE static bool
 radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info, uint32_t drawCount,
@@ -15278,6 +15518,10 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
    const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+#ifdef __ANDROID__
+   struct radv_cmd_state *state127 = &cmd_buffer->state;
+#endif
 
    if (unlikely(cmd_buffer->xprof_pass))
       radv_xprof_draw_slow(cmd_buffer, drawCount);
@@ -15376,8 +15620,50 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
     * excluded because the pending flush also makes the generated commands visible to the CP, which
     * executes them long before PRE_DEPTH.
     */
-   if (cmd_buffer->state.flush_bits)
+#ifdef __ANDROID__
+   struct radv_rendering_state *r136 = &state127->render;
+   const bool legacy_force = !dgc && radv_rg8_feedback_legacy(state127, pdev->info.xclipse_model) &&
+                             state127->dynamic.color_write_mask == 0x00f0f0ffu;
+   const bool extra_rg8 = !dgc && pdev->info.xclipse_model == AC_XCLIPSE_950 &&
+                          !state127->meta.inside_meta_op && radv_rg8_feedback(state127);
+   const bool sync_rg8 = legacy_force || extra_rg8;
+   state127->effective127 = 0;
+   bool sync_r32 = false;
+   const bool compare143 = r136->policy139 && r136->active;
+   struct radv_choice139 choice143 = {0};
+   if (unlikely(compare143)) {
+      if (dgc || drawCount != 1 || max_indirect_draw_count > 1)
+         radv_writer_cancel(&cmd_buffer->state.render.writer202);
+      choice143 = radv_139_select(state127);
+      if (r136->writer202.key.bit) {
+         const unsigned guards = radv_blocks203(cmd_buffer) | (dgc << 10) | ((drawCount != 1) << 11) |
+                                 (!!info->indirect_va << 12) | (!!info->strmout_va << 13) | (sync_rg8 << 14);
+         radv_writer_draw(&r136->writer202, choice143.writes,
+                          state127->dynamic.feedback_loop_aspects & VK_IMAGE_ASPECT_COLOR_BIT,
+                          radv_writer_draw209(&r136->writer202, state127->active_occlusion_queries, guards));
+      }
+      if (!state127->meta.inside_meta_op)
+         radv_reload_draw(&cmd_buffer->reload72, choice143.writes,
+                          state127->dynamic.feedback_loop_aspects & VK_IMAGE_ASPECT_COLOR_BIT,
+                          !dgc && drawCount == 1 && !info->indirect_va && !info->strmout_va && !sync_rg8);
+      if (choice143.hits && radv_139_auto(r136->policy139) && !dgc && !sync_rg8)
+         sync_r32 = true;
+   }
+   if (unlikely(sync_r32))
+      radv_sync_r32_feedback(cmd_buffer);
+#else
+   const bool sync_rg8 = false;
+#endif
+   if (unlikely(sync_rg8)) {
+      struct radv_cmd_state *s = &cmd_buffer->state;
+      s->rb_clean = false;
+      /* Preserve pending data flushes. Only add metadata maintenance at L2. */
+      s->flush_bits |= AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_INV_VMEM | AC_BARRIER_INV_L2_METADATA;
+      s->pws_acquire_point = AC_PWS_ACQUIRE_POINT_PFP;
+      radv_emit_cache_flush(cmd_buffer, false);
+   } else if (cmd_buffer->state.flush_bits) {
       radv_emit_cache_flush(cmd_buffer, !dgc);
+   }
 
    /* <-- CUs are idle here if shaders are synchronized. */
 
@@ -15410,6 +15696,10 @@ ALWAYS_INLINE static bool
 radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info,
                           const struct radv_taskmesh_userdata *userdata, bool dgc)
 {
+#ifdef __ANDROID__
+   radv_reload_forget(&cmd_buffer->reload72);
+   radv_writer_cancel(&cmd_buffer->state.render.writer202);
+#endif
    const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
@@ -17675,6 +17965,9 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
+#ifdef __ANDROID__
+   radv_reload_transition(&cmd_buffer->reload72, image, src_layout, dst_layout, src_family_index, dst_family_index);
+#endif
    enum radv_queue_family src_qf = vk_queue_to_radv(pdev, src_family_index);
    enum radv_queue_family dst_qf = vk_queue_to_radv(pdev, dst_family_index);
    if (image->exclusive && src_family_index != dst_family_index) {
@@ -17790,6 +18083,9 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
        ac_xclipse_full_db_flush(&pdev->info))
       cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_AND_INV_CB;
 
+#ifdef __ANDROID__
+   cmd_buffer->state.effective127 = cmd_buffer->state.flush_bits;
+#endif
    radv_cs_emit_cache_flush(device->ws, cs, pdev->info.gfx_level, &cmd_buffer->eop_fence_idx, cmd_buffer->eop_fence_va,
                             cmd_buffer->state.flush_bits, &cmd_buffer->state.rgp_flush_bits, pws_acquire_point,
                             cmd_buffer->eop_bug_va);
@@ -17851,8 +18147,18 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
 
 static void
 radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDependencyInfo *dep_infos,
-             enum rgp_barrier_reason reason)
+             enum rgp_barrier_reason reason, bool sync_r32)
 {
+#ifdef __ANDROID__
+   struct radv_rendering_state *render = &cmd_buffer->state.render;
+   const bool keep = radv_keep_writer205(&render->writer202, sync_r32,
+                                         reason == RGP_BARRIER_EXTERNAL_CMD_PIPELINE_BARRIER,
+                                         cmd_buffer->vk.runtime_rp_barrier, cmd_buffer->state.meta.inside_meta_op,
+                                         render->active, render->instance127, dep_count, dep_infos);
+   if (!keep) {
+      radv_writer_cancel(&render->writer202);
+   }
+#endif
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
    enum ac_barrier_flags src_flush_bits = 0;
@@ -18022,7 +18328,14 @@ radv_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *
       barrier_reason = RGP_BARRIER_EXTERNAL_CMD_PIPELINE_BARRIER;
    }
 
-   radv_barrier(cmd_buffer, 1, pDependencyInfo, barrier_reason);
+#ifdef __ANDROID__
+   bool resume72 = radv_reload_contiguous(&cmd_buffer->reload72, cmd_buffer->cs->b->buf, cmd_buffer->cs->b->cdw);
+#endif
+   radv_barrier(cmd_buffer, 1, pDependencyInfo, barrier_reason, 0);
+#ifdef __ANDROID__
+   if (resume72)
+      radv_reload_mark(&cmd_buffer->reload72, cmd_buffer->cs->b->buf, cmd_buffer->cs->b->cdw);
+#endif
 }
 
 static void
@@ -18142,7 +18455,7 @@ radv_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const Vk
       assert(cs->b->cdw <= cdw_max);
    }
 
-   radv_barrier(cmd_buffer, eventCount, pDependencyInfos, RGP_BARRIER_EXTERNAL_CMD_WAIT_EVENTS);
+   radv_barrier(cmd_buffer, eventCount, pDependencyInfos, RGP_BARRIER_EXTERNAL_CMD_WAIT_EVENTS, 0);
 }
 
 void
@@ -18293,6 +18606,10 @@ radv_CmdBeginConditionalRendering2EXT(VkCommandBuffer commandBuffer,
                                       const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+#ifdef __ANDROID__
+   radv_writer_cancel(&cmd_buffer->state.render.writer202);
+   radv_reload_forget(&cmd_buffer->reload72);
+#endif
    const uint64_t va = pConditionalRenderingBegin->addressRange.address;
    bool draw_visible = true;
 
@@ -18457,6 +18774,9 @@ radv_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstC
                                   const VkDeviceSize *pCounterBufferOffsets)
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+#ifdef __ANDROID__
+   radv_writer_cancel(&cmd_buffer->state.render.writer202);
+#endif
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
@@ -18492,6 +18812,9 @@ radv_CmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer, uint32_t first
                                    const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+#ifdef __ANDROID__
+   radv_writer_cancel(&cmd_buffer->state.render.writer202);
+#endif
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const enum amd_ip_type ring = radv_queue_family_to_ring(pdev, cmd_buffer->qf);

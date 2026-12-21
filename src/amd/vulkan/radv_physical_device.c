@@ -458,7 +458,6 @@ radv_xclipse_skip_raw_knob(const char *entry)
 {
    static const char *const skip[] = {
       "RADV_XCLIPSE_FILTER_EMU", "debug.radv_xclipse_filter_emu",
-      "RADV_XCLIPSE_OTHAY_R16", "RADV_XCLIPSE_OTHAY_R16_354",
       "RADV_XCLIPSE_LOG",     "debug.radv_xclipse_log",
       "RADV_XCLIPSE_PERF",    "debug.radv_xclipse_perf",
       "RADV_XCLIPSE_PERF_MS", "debug.radv_xclipse_perf_ms",
@@ -594,10 +593,6 @@ radv_device_get_cache_uuid(struct radv_physical_device *pdev, void *uuid)
 
    if (pdev->xclipse_filter_emulation)
       _mesa_blake3_update(&ctx, "xclipse_filter_emulation", sizeof("xclipse_filter_emulation"));
-   if (pdev->xclipse_othay_r16)
-      _mesa_blake3_update(&ctx, "xclipse_othay_r16_v1", sizeof("xclipse_othay_r16_v1"));
-   if (pdev->xclipse_othay_r16_354)
-      _mesa_blake3_update(&ctx, "xclipse_othay_r16_354_v1", sizeof("xclipse_othay_r16_354_v1"));
 
 #if AMD_LLVM_AVAILABLE
    if (pdev->use_llvm && !disk_cache_get_function_identifier(LLVMInitializeAMDGPUTargetInfo, &ctx))
@@ -2838,9 +2833,8 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
    memset(p->deviceLUID, 0, VK_LUID_SIZE);
 
    snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE, "radv");
-   snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 "%s%s%s",
-            radv_get_compiler_string(pdev), pdev->xclipse_othay_r16 ? " [othay-r16-v1]" : "",
-            pdev->xclipse_othay_r16_354 ? " [othay-r16-354-v1]" : "");
+   snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 "%s",
+            radv_get_compiler_string(pdev));
 
    p->conformanceVersion = (VkConformanceVersion){
       .major = 1,
@@ -3181,15 +3175,8 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    }
 #endif
 
-#if DETECT_OS_ANDROID
-   const char *othay_r16 = getenv("RADV_XCLIPSE_OTHAY_R16");
-   pdev->xclipse_othay_r16 = !pdev->use_llvm && pdev->info.xclipse_model == AC_XCLIPSE_950 &&
-                            othay_r16 && !strcmp(othay_r16, "1");
-   const char *othay_r16_354 = getenv("RADV_XCLIPSE_OTHAY_R16_354");
-   pdev->xclipse_othay_r16_354 = pdev->xclipse_othay_r16 && othay_r16_354 && !strcmp(othay_r16_354, "1");
-#endif
    pdev->xclipse_filter_emulation =
-      !pdev->xclipse_othay_r16 && !pdev->use_llvm && ac_xclipse_filter_emulation(&pdev->info);
+      !pdev->use_llvm && ac_xclipse_filter_emulation(&pdev->info);
 
 #if DETECT_OS_ANDROID
    pdev->emulate_etc2 = !pdev->info.has_etc_support;

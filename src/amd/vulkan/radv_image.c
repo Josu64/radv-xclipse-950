@@ -250,7 +250,8 @@ radv_log_dcc_decision(struct radv_device *device, const struct radv_image *image
                       const VkImageCreateInfo *pCreateInfo, VkFormat format, const char *stage, const char *why)
 {
 #ifdef __ANDROID__
-   if (ac_xclipse_log_level() < 1 || !pCreateInfo ||
+   const bool log_dcc = ac_xclipse_log_level() >= 1;
+   if (!log_dcc || !pCreateInfo ||
        !(image->vk.usage & (VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR |
                             VK_IMAGE_USAGE_2_DEPTH_STENCIL_ATTACHMENT_BIT_KHR | VK_IMAGE_USAGE_2_STORAGE_BIT_KHR)))
       return;
@@ -346,14 +347,16 @@ radv_use_dcc_for_image_early(struct radv_device *device, struct radv_image *imag
 
    if (!radv_are_formats_dcc_compatible(pdev, pCreateInfo->pNext, format, image->vk.create_flags, sign_reinterpret))
       return dcc_no("formats_incompatible(mutable_format_list)");
+
    return true;
 }
 
 static bool
 radv_use_dcc_for_image_late(struct radv_device *device, struct radv_image *image)
 {
-   if (!radv_image_has_dcc(image))
+   if (!radv_image_has_dcc(image)) {
       return dcc_no("late:no_dcc");
+   }
 
    if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return true;
@@ -1649,6 +1652,8 @@ radv_image_create(VkDevice _device, const struct radv_image_create_info *create_
 
    vk_image_init(&device->vk, &image->vk, pCreateInfo);
 
+   image->feedback_dcc135 = false;
+
    image->plane_count = vk_format_get_plane_count(format);
    image->disjoint = image->plane_count > 1 && image->vk.create_flags & VK_IMAGE_CREATE_2_DISJOINT_BIT_KHR;
 
@@ -1898,7 +1903,7 @@ radv_layout_dcc_compressed(const struct radv_device *device, const struct radv_i
    if (queue_mask == BITFIELD_BIT(RADV_QUEUE_TRANSFER) && !pdev->info.sdma_supports_compression)
       return false;
 
-   if (layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+   if (layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT && !image->feedback_dcc135) {
       /* Do not compress DCC with feedback loops because we can't read&write it without introducing
        * corruption.
        */

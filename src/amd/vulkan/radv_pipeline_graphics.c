@@ -3339,9 +3339,6 @@ radv_graphics_pipeline_init(struct radv_graphics_pipeline *pipeline, struct radv
                             struct vk_pipeline_cache *cache, const VkGraphicsPipelineCreateInfo *pCreateInfo)
 {
    bool fast_linking_enabled = radv_is_fast_linking_enabled(pCreateInfo);
-#ifdef __ANDROID__
-   pipeline->mip_writer_fast_link = fast_linking_enabled;
-#endif
    struct radv_graphics_pipeline_state gfx_state;
    VkResult result = VK_SUCCESS;
 

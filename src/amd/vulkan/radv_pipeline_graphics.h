@@ -138,10 +138,6 @@ struct radv_graphics_pipeline {
 
    VkShaderStageFlags active_stages;
 
-#ifdef __ANDROID__
-   bool mip_writer_fast_link;
-#endif
-
    struct radv_dynamic_state dynamic_state;
 
    struct radv_multisample_state ms;

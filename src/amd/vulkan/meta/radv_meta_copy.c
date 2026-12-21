@@ -663,6 +663,12 @@ radv_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuf
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(radv_image, src_image, pCopyImageToBufferInfo->srcImage);
    VK_FROM_HANDLE(radv_buffer, dst_buffer, pCopyImageToBufferInfo->dstBuffer);
+#ifdef __ANDROID__
+   struct radv_reload72 *s72 = &cmd_buffer->reload72;
+   radv_reload_copy(s72, cmd_buffer->cs->b->buf, cmd_buffer->cs->b->cdw, src_image,
+                     pCopyImageToBufferInfo->srcImageLayout, dst_buffer->bo);
+#endif
+
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
@@ -713,6 +719,9 @@ radv_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuf
    radv_meta_end(cmd_buffer);
 
    radv_resume_conditional_rendering(cmd_buffer);
+#ifdef __ANDROID__
+   radv_reload_mark(s72, cs->b->buf, cs->b->cdw);
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL

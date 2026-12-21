@@ -210,7 +210,6 @@ libradv_files = files(
   'radv_sdma.c',
   'radv_sdma.h',
   'radv_shader.c',
-  'radv_mip_writer_trace.c',
   'radv_shader.h',
   'radv_shader_args.c',
   'radv_shader_args.h',
