@@ -10,6 +10,8 @@
 
 #include <sys/system_properties.h>
 #include "radv_cmd_buffer.h"
+#include "radv_xclipse_task.h"
+#include "util/hash_table.h"
 #include "meta/radv_meta.h"
 #include "radv_logcat.h"
 #include "ac_xclipse_log.h"
@@ -1337,6 +1339,16 @@ radv_cmd_buffer_init_shader_part_cache(struct radv_device *device, struct radv_c
 static void radv_destroy_msrtss_transients(struct radv_cmd_buffer *cmd_buffer);
 
 static void
+radv_x950_free_tile_programs(struct radv_cmd_buffer *cmd_buffer)
+{
+   if (cmd_buffer->x950_tiles)
+      _mesa_hash_table_destroy(cmd_buffer->x950_tiles, NULL);
+   cmd_buffer->x950_tiles = NULL;
+   cmd_buffer->x950_table = 0;
+   cmd_buffer->x950_uses_tile_ib = false;
+}
+
+static void
 radv_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
 {
    struct radv_cmd_buffer *cmd_buffer = container_of(vk_cmd_buffer, struct radv_cmd_buffer, vk);
@@ -1401,6 +1413,7 @@ radv_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
       }
    }
 
+   radv_x950_free_tile_programs(cmd_buffer);
    vk_command_buffer_finish(&cmd_buffer->vk);
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
 }
@@ -1514,6 +1527,7 @@ radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, UNUSED VkCommandB
    cmd_buffer->gang.sem.follower_value = 0;
    cmd_buffer->gang.sem.emitted_follower_value = 0;
    cmd_buffer->gang.sem.va = 0;
+   radv_x950_free_tile_programs(cmd_buffer);
    memset(&cmd_buffer->queue_state, 0, sizeof(cmd_buffer->queue_state));
    memset(&cmd_buffer->state, 0, sizeof(cmd_buffer->state));
 
@@ -11356,7 +11370,11 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
       /* Do not launch an IB2 for secondary command buffers that contain
        * DRAW_{INDEX}_INDIRECT_{MULTI} on GFX6-7 because it's illegal and hangs the GPU.
        */
-      const bool allow_ib2 = !secondary->state.uses_draw_indirect || pdev->info.gfx_level >= GFX8;
+      /* The X950 tiled indirect task path already calls an IB2. Inline such
+       * secondaries so that executing them doesn't introduce an IB3. */
+      const bool tiled_task = secondary->x950_uses_tile_ib;
+      primary->x950_uses_tile_ib |= tiled_task;
+      const bool allow_ib2 = !tiled_task && (!secondary->state.uses_draw_indirect || pdev->info.gfx_level >= GFX8);
 
       radv_merge_queue_state(&secondary->queue_state, &primary->queue_state);
 
@@ -16125,15 +16143,14 @@ radv_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer, const VkDraw
  *   mesh workgroups with the draw index as the ring entry.
  */
 static void
-radv_xclipse_emit_mesh_draw_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_t data_va, uint32_t draw_count,
-                                     uint64_t count_va, uint32_t draw_index_reg)
+radv_xclipse_emit_mesh_draw_indirect_cs(struct radv_cmd_buffer *cmd_buffer, struct radv_cmd_stream *cs,
+                                        uint64_t data_va, uint32_t draw_count, uint64_t count_va, uint32_t draw_index_reg)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const uint32_t view_mask = cmd_buffer->state.render.view_mask;
    const bool predicating = cmd_buffer->state.cond_render.enabled;
    const uint32_t base_reg = cmd_buffer->state.vtx_base_sgpr;
-   struct radv_cmd_stream *cs = cmd_buffer->cs;
 
    assert(base_reg);
 
@@ -16168,10 +16185,17 @@ radv_xclipse_emit_mesh_draw_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_
    cmd_buffer->state.uses_draw_indirect = true;
 }
 
+static void
+radv_xclipse_emit_mesh_draw_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_t data_va, uint32_t draw_count,
+                                     uint64_t count_va, uint32_t draw_index_reg)
+{
+   radv_xclipse_emit_mesh_draw_indirect_cs(cmd_buffer, cmd_buffer->cs, data_va, draw_count, count_va, draw_index_reg);
+}
+
 /* Convert the application's commands. Returns the address of the 16-byte records. */
 static uint64_t
 radv_xclipse_convert_draw_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info,
-                                     uint32_t max_count, bool task)
+                                     uint32_t max_count, bool task, uint32_t base)
 {
    unsigned offset;
 
@@ -16182,8 +16206,8 @@ radv_xclipse_convert_draw_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, const s
 
    const uint64_t dst_va = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + offset;
 
-   radv_xclipse_convert_mesh_tasks(cmd_buffer, info->indirect_va, info->stride, info->count_va, max_count, task,
-                                   dst_va);
+   radv_xclipse_convert_mesh_tasks(cmd_buffer, info->indirect_va + (uint64_t)base * info->stride,
+                                   info->stride, info->count_va, max_count, task, dst_va, base, false);
    return dst_va;
 }
 
@@ -16236,6 +16260,13 @@ radv_xclipse_emit_task_state(struct radv_cmd_buffer *cmd_buffer)
 
 /* One task dispatch followed by the mesh draws it produced. indirect_va != 0 reads the grid from
  * memory. Ring entries [0, n) are used, counted from the workgroup 'first' along x. */
+static bool
+radv_x950_task_tiles(const struct radv_physical_device *pdev)
+{
+   return pdev->info.xclipse_model == AC_XCLIPSE_950 && pdev->info.gfx_level == GFX10_3 &&
+          pdev->task_info.num_entries == RADV_X950_TASK_CAPACITY + 1;
+}
+
 static void
 radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const uint32_t grid[3], uint32_t first,
                                      uint32_t n, uint64_t indirect_va, uint32_t draw_id)
@@ -16253,6 +16284,8 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    const uint64_t count_va = draw_ring_va + (uint64_t)max_entries * AC_TASK_DRAW_ENTRY_BYTES;
    struct radv_cmd_stream *cs = cmd_buffer->cs;
    uint32_t initiator = device->dispatch_initiator | S_00B800_CS_W32_EN(task_shader->info.wave_size == 32);
+
+   const bool tiled = !indirect_va && radv_x950_task_tiles(pdev);
 
    /* Mesh shaders of an earlier draw may still read the payload ring. */
    cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS;
@@ -16298,19 +16331,25 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
          radeon_emit(grid[2]);
       }
 
+      const uint32_t x = grid[0], y = grid[1];
+      const uint32_t last = first + n - 1;
       if (first) {
+         initiator &= ~S_00B800_FORCE_START_AT_000(1);
          radeon_set_sh_reg_seq(R_00B810_COMPUTE_START_X, 3);
-         radeon_emit(first);
-         radeon_emit(0);
-         radeon_emit(0);
+         radeon_emit(first % x);
+         radeon_emit(first / x % y);
+         radeon_emit(first / (x * y));
       } else {
          initiator |= S_00B800_FORCE_START_AT_000(1);
       }
 
-      radeon_emit(PKT3(PKT3_DISPATCH_DIRECT, 3, 0) | PKT3_SHADER_TYPE_S(1));
-      radeon_emit(grid[1] == 1 && grid[2] == 1 ? first + n : grid[0]);
-      radeon_emit(grid[1]);
-      radeon_emit(grid[2]);
+      /* Absolute exclusive ends. Legacy multidimensional dispatches cover the full grid. */
+      const bool split = tiled || (y == 1 && grid[2] == 1);
+      radeon_emit(PKT3(PKT3_DISPATCH_DIRECT, 3, tiled && cmd_buffer->state.cond_render.enabled) |
+                  PKT3_SHADER_TYPE_S(1));
+      radeon_emit(split ? last % x + 1 : x);
+      radeon_emit(split ? last / x % y + 1 : y);
+      radeon_emit(split ? last / (x * y) + 1 : grid[2]);
       radeon_emit(initiator);
       radeon_end();
    }
@@ -16330,6 +16369,19 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, draw_ring_va, indirect_va ? max_entries : n,
                                         indirect_va ? count_va : 0,
                                         radv_get_user_sgpr(mesh_shader, AC_UD_TASK_RING_ENTRY));
+   if (tiled)
+      cmd_buffer->state.ps_idle = false;
+}
+
+static void
+radv_xclipse_finish_task_draw(struct radv_cmd_buffer *cmd_buffer)
+{
+   /* The compute registers now hold the task shader. */
+   radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE);
+   radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+   cmd_buffer->push_constant_stages |= VK_SHADER_STAGE_COMPUTE_BIT | RADV_RT_STAGE_BITS;
+   cmd_buffer->push_constant_clean_stages = 0;
+   cmd_buffer->state.dirty |= RADV_CMD_DIRTY_COMPUTE_PIPELINE | RADV_CMD_DIRTY_RAY_TRACING_PIPELINE;
 }
 
 static void
@@ -16346,6 +16398,19 @@ radv_xclipse_emit_task_draw(struct radv_cmd_buffer *cmd_buffer, const struct rad
    if (info->indirect_va) {
       for (uint32_t i = 0; i < info->count; i++)
          radv_xclipse_emit_task_dispatch_draw(cmd_buffer, grid, 0, 0, info->indirect_va + (uint64_t)i * info->stride, i);
+   } else if (radv_x950_task_tiles(pdev)) {
+      if (x && y && z) {
+         /* Match x950_store_task_tile: never cross a partial row or plane. */
+         const uint32_t plane = x * y;
+         const uint32_t unit = plane <= max_entries ? plane : x <= max_entries ? x : 1;
+         const uint32_t boundary = plane <= max_entries ? plane * z : x <= max_entries ? plane : x;
+         const uint32_t step = max_entries / unit * unit;
+         for (uint32_t first = 0; first < plane * z;) {
+            const uint32_t n = MIN2(step, boundary - first % boundary);
+            radv_xclipse_emit_task_dispatch_draw(cmd_buffer, grid, first, n, 0, 0);
+            first += n;
+         }
+      }
    } else if (y == 1 && z == 1) {
       /* More workgroups than ring entries: several passes along x. */
       for (uint32_t first = 0; first < x; first += max_entries)
@@ -16354,12 +16419,235 @@ radv_xclipse_emit_task_draw(struct radv_cmd_buffer *cmd_buffer, const struct rad
       radv_xclipse_emit_task_dispatch_draw(cmd_buffer, grid, 0, MIN2(x * y * z, max_entries), 0, 0);
    }
 
-   /* The compute registers now hold the task shader. */
-   radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE);
-   radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
-   cmd_buffer->push_constant_stages |= VK_SHADER_STAGE_COMPUTE_BIT | RADV_RT_STAGE_BITS;
-   cmd_buffer->push_constant_clean_stages = 0;
-   cmd_buffer->state.dirty |= RADV_CMD_DIRTY_COMPUTE_PIPELINE | RADV_CMD_DIRTY_RAY_TRACING_PIPELINE;
+   radv_xclipse_finish_task_draw(cmd_buffer);
+}
+
+/* Adapted from VictorCunha (#47), using the ordinary 950 mesh consumer.
+ * For GPU-provided grids the number of passes isn't known when recording.
+ * Reuse an immutable, CPU-authored sequence of conditional tile packets for
+ * all API draws in this call. The conversion shader writes only the data
+ * table. It never supplies packet headers, addresses or IB lengths. */
+#define X950_PAGE_TILES 128u
+#define X950_TILE_PAGES (RADV_X950_TASK_TILES / X950_PAGE_TILES)
+/* Two 128-DW barrier reservations, at most seven register loads,
+ * setup, and at most six 3-DW SGPR writes + 10-DW MULTI per view. */
+#define X950_TILE_DW (384 + 32 * AC_MULTIVIEW_MAX_VIEWS)
+static_assert(AC_MULTIVIEW_MAX_VIEWS == 8 && RADV_X950_TASK_TILES % X950_PAGE_TILES == 0,
+              "review tile and page bounds");
+
+static void
+radv_x950_load_regs(struct radv_cmd_stream *cs, uint32_t loc, uint64_t addr, unsigned count)
+{
+   if (!loc)
+      return;
+   const unsigned dw = (loc - SI_SH_REG_OFFSET) >> 2;
+   if (count > 1 && ac_titan_run_split(SI_SH_REG_OFFSET, dw, count)) {
+      for (unsigned i = 0; i < count; i++)
+         radv_x950_load_regs(cs, loc + 4 * i, addr + 4 * i, 1);
+      return;
+   }
+   radeon_begin(cs);
+   radeon_emit(PKT3(PKT3_LOAD_SH_REG_INDEX, 3, 0));
+   radeon_emit(addr);
+   radeon_emit(addr >> 32);
+   radeon_emit(ac_titan_remap_dw(SI_SH_REG_OFFSET, dw));
+   radeon_emit(count);
+   radeon_end();
+}
+
+static unsigned
+radv_x950_emit_tile(struct radv_cmd_buffer *cmd_buffer, uint32_t *words, uint64_t addr)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radv_shader *task = cmd_buffer->state.shaders[MESA_SHADER_TASK];
+   const struct radv_shader *mesh = cmd_buffer->state.shaders[MESA_SHADER_MESH];
+   const uint64_t ring = radv_buffer_get_va(device->xclipse_task_bo) + pdev->task_info.draw_ring_offset;
+   struct ac_cmdbuf ib = {.buf = words, .max_dw = X950_TILE_DW, .reserved_dw = X950_TILE_DW};
+   struct radv_cmd_stream temp = {.b = &ib, .hw_ip = AMD_IP_GFX,
+                                  .xclipse_legacy_sync = cmd_buffer->cs->xclipse_legacy_sync};
+   struct radv_cmd_stream *cs = &temp;
+   enum ac_rgp_flush_bits bits = 0;
+
+   ac_emit_cp_cond_exec(&ib, pdev->info.gfx_level, addr + RADV_X950_TILE_ACTIVE, 0);
+   const unsigned start = ib.cdw;
+   radv_cs_emit_cache_flush(device->ws, cs, pdev->info.gfx_level, NULL, 0,
+                            AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS, &bits, AC_PWS_ACQUIRE_POINT_PFP, 0);
+   radv_x950_load_regs(cs, R_00B810_COMPUTE_START_X, addr, 3);
+   radv_x950_load_regs(cs, radv_get_user_sgpr_loc(task, AC_UD_TASK_RING_ENTRY), addr + 12, 1);
+   radv_x950_load_regs(cs, radv_get_user_sgpr_loc(task, AC_UD_CS_GRID_SIZE), addr + 32, 3);
+   radv_emit_indirect_buffer(cs, addr + 16, true);
+   {
+      radeon_begin(cs);
+      radeon_emit(PKT3(PKT3_DISPATCH_INDIRECT, 1, cmd_buffer->state.cond_render.enabled) | PKT3_SHADER_TYPE_S(1));
+      radeon_emit(0);
+      radeon_emit((device->dispatch_initiator & ~S_00B800_FORCE_START_AT_000(1)) |
+                  S_00B800_CS_W32_EN(task->info.wave_size == 32));
+      radeon_end();
+   }
+   radv_cs_emit_cache_flush(device->ws, cs, pdev->info.gfx_level, NULL, 0,
+                            AC_BARRIER_SYNC_CS | AC_BARRIER_INV_VMEM | AC_BARRIER_INV_SMEM | AC_BARRIER_INV_L2 |
+                               AC_BARRIER_WB_L2 | AC_BARRIER_PFP_SYNC_ME,
+                            &bits, AC_PWS_ACQUIRE_POINT_PFP, 0);
+   radv_xclipse_emit_mesh_draw_indirect_cs(cmd_buffer, cs, ring, RADV_X950_TASK_CAPACITY, addr + 28,
+                                          radv_get_user_sgpr(mesh, AC_UD_TASK_RING_ENTRY));
+   if (start != 5 || ib.cdw <= start || ib.cdw > X950_TILE_DW)
+      return 0;
+   words[start - 1] = ib.cdw - start;
+   return ib.cdw;
+}
+
+struct radv_x950_tile_key {
+   unsigned dw;
+   uint32_t words[X950_TILE_DW];
+};
+
+struct radv_x950_tile_program {
+   struct radv_x950_tile_key key;
+   uint64_t packets;
+   unsigned page_dw, stride;
+};
+
+static uint32_t
+radv_x950_hash_tile(const void *data)
+{
+   const struct radv_x950_tile_key *key = data;
+   return _mesa_hash_data(key->words, key->dw * 4);
+}
+
+static bool
+radv_x950_equal_tiles(const void *a, const void *b)
+{
+   const struct radv_x950_tile_key *x = a, *y = b;
+   return x->dw == y->dw && !memcmp(x->words, y->words, x->dw * 4);
+}
+
+/* Only the fixed-stride row address changes between tiles. Key all first
+ * tile words including shader register layout, predicates and views. */
+static struct radv_x950_tile_program *
+radv_x950_get_pages(struct radv_cmd_buffer *cmd_buffer)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(radv_cmd_buffer_device(cmd_buffer));
+   const uint32_t alignment = pdev->info.ip[AMD_IP_GFX].ib_alignment;
+   const uint32_t pad_mask = pdev->info.ip[AMD_IP_GFX].ib_pad_dw_mask;
+   const uint64_t table = cmd_buffer->x950_table;
+   struct hash_table *cache = cmd_buffer->x950_tiles;
+   struct radv_x950_tile_key key = {0};
+   key.dw = radv_x950_emit_tile(cmd_buffer, key.words, table);
+   if (!key.dw)
+      goto invalid;
+   struct hash_entry *entry = _mesa_hash_table_search(cache, &key);
+   if (entry)
+      return entry->data;
+
+   struct radv_x950_tile_program *program = ralloc(cache, struct radv_x950_tile_program);
+   if (!program)
+      goto oom;
+   program->key = key;
+   const unsigned page_dw = (key.dw * X950_PAGE_TILES + pad_mask) & ~pad_mask;
+   if (!alignment || alignment > 4096 || page_dw >= (1u << 20) || page_dw < key.dw * X950_PAGE_TILES)
+      goto invalid;
+   program->page_dw = page_dw;
+   program->stride = align(page_dw * 4, alignment);
+   unsigned offset;
+   void *map;
+   if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, program->stride * X950_TILE_PAGES, alignment, &offset, &map))
+      return NULL;
+   program->packets = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + offset;
+   if (program->packets % alignment)
+      goto invalid;
+   for (unsigned page = 0; page < X950_TILE_PAGES; page++) {
+      uint32_t *dst = (uint32_t *)((uint8_t *)map + page * program->stride);
+      for (unsigned i = 0; i < X950_PAGE_TILES; i++) {
+         const unsigned t = page * X950_PAGE_TILES + i;
+         if (radv_x950_emit_tile(cmd_buffer, key.words, table + t * RADV_X950_TILE_BYTES) != key.dw)
+            goto invalid;
+         memcpy(dst + i * key.dw, key.words, key.dw * 4);
+      }
+      for (unsigned i = key.dw * X950_PAGE_TILES; i < page_dw; i++)
+         dst[i] = pdev->info.gfx_ib_pad_with_type2 ? PKT2_NOP_PAD : PKT3_NOP_PAD;
+   }
+   if (!_mesa_hash_table_insert(cache, &program->key, program))
+      goto oom;
+   return program;
+
+oom:
+   vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   return NULL;
+invalid:
+   vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_UNKNOWN);
+   return NULL;
+}
+
+static void
+radv_x950_draw_task_tiles(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   struct radv_cmd_stream *cs = cmd_buffer->cs;
+   struct radv_x950_tile_program *program = NULL;
+   if (!cmd_buffer->x950_tiles) {
+      unsigned offset;
+      if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, RADV_X950_TASK_TILES * RADV_X950_TILE_BYTES, 64, &offset, NULL))
+         return;
+      cmd_buffer->x950_table = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + offset;
+      cmd_buffer->x950_tiles = _mesa_hash_table_create(NULL, radv_x950_hash_tile, radv_x950_equal_tiles);
+      if (!cmd_buffer->x950_tiles) {
+         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+   }
+   const uint64_t table = cmd_buffer->x950_table;
+
+   for (uint32_t draw = 0; draw < info->count; draw++) {
+      /* Only the single graphics queue executes these pages. Drain both
+       * readers of the ring and order CP table reads before overwriting
+       * the table, including re-execution and all-inactive pages. */
+      radv_emit_cache_flush(cmd_buffer, false);
+      enum ac_rgp_flush_bits bits = 0;
+      radv_cs_emit_cache_flush(device->ws, cs, pdev->info.gfx_level, NULL, 0,
+                               AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS |
+                                  AC_BARRIER_PFP_SYNC_ME,
+                               &bits, AC_PWS_ACQUIRE_POINT_PFP, 0);
+      /* Meta must initialize every flag even when the API draw is skipped. */
+      radv_suspend_conditional_rendering(cmd_buffer);
+      radv_xclipse_convert_mesh_tasks(cmd_buffer, info->indirect_va + (uint64_t)draw * info->stride, info->stride,
+                                      info->count_va, 1, true, table, draw, true);
+      radv_resume_conditional_rendering(cmd_buffer);
+      cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2 | AC_BARRIER_INV_SMEM;
+      if (vk_command_buffer_has_error(&cmd_buffer->vk) || !radv_before_taskmesh_draw(cmd_buffer, info, NULL, false))
+         return;
+      radv_xclipse_emit_task_state(cmd_buffer);
+      radv_emit_cache_flush(cmd_buffer, false);
+
+      if (!program) {
+         program = radv_x950_get_pages(cmd_buffer);
+         if (!program)
+            return;
+      }
+
+      const struct radv_shader *task = cmd_buffer->state.shaders[MESA_SHADER_TASK];
+      const uint32_t id_loc = radv_get_user_sgpr_loc(task, AC_UD_CS_TASK_DRAW_ID);
+      cmd_buffer->x950_uses_tile_ib = true;
+      radeon_check_space(device->ws, cs->b, 8 + 9 * X950_TILE_PAGES);
+      {
+         radeon_begin(cs);
+         if (id_loc)
+            radeon_set_sh_reg(id_loc, draw);
+         if (cmd_buffer->state.uses_drawid)
+            radeon_set_sh_reg(cmd_buffer->state.vtx_base_sgpr + 8, draw);
+         radeon_end();
+      }
+      for (unsigned page = 0; page < X950_TILE_PAGES; page++) {
+         uint64_t flag = table + page * X950_PAGE_TILES * RADV_X950_TILE_BYTES + RADV_X950_TILE_ACTIVE;
+         ac_emit_cp_cond_exec(cs->b, pdev->info.gfx_level, flag, 4);
+         device->ws->cs_execute_ib(cs->b, NULL, program->packets + page * program->stride, program->page_dw, false);
+      }
+      radv_invalidate_vertex_draw_state(cmd_buffer);
+      cmd_buffer->state.ps_idle = false;
+      radv_xclipse_finish_task_draw(cmd_buffer);
+      radv_after_draw(cmd_buffer);
+   }
 }
 
 #define RADV_XCLIPSE_MAX_TASK_DRAWS 64
@@ -16373,41 +16661,60 @@ radv_xclipse_draw_mesh_tasks_indirect(struct radv_cmd_buffer *cmd_buffer, struct
    if (!info->count)
       return;
 
+   const struct radv_physical_device *pdev = radv_device_physical(radv_cmd_buffer_device(cmd_buffer));
+   if (has_task && radv_x950_task_tiles(pdev)) {
+      radv_x950_draw_task_tiles(cmd_buffer, info);
+      return;
+   }
+
    if (has_task) {
       info->count = MIN2(info->count, RADV_XCLIPSE_MAX_TASK_DRAWS);
-
       if (info->count_va) {
-         /* Entries past the count become empty dispatches. */
-         info->indirect_va = radv_xclipse_convert_draw_mesh_tasks(cmd_buffer, info, info->count, true);
+         info->indirect_va = radv_xclipse_convert_draw_mesh_tasks(cmd_buffer, info, info->count, true, 0);
          info->stride = 16;
          info->count_va = 0;
       }
-   } else {
-      info->count = MIN2(info->count, RADV_XCLIPSE_MAX_MESH_DRAWS);
-      info->indirect_va = radv_xclipse_convert_draw_mesh_tasks(cmd_buffer, info, info->count, false);
-      info->stride = 16;
+      if (info->indirect_va && radv_before_taskmesh_draw(cmd_buffer, info, NULL, false)) {
+         radv_xclipse_emit_task_draw(cmd_buffer, info, 0, 0, 0);
+         radv_after_draw(cmd_buffer);
+      }
+      return;
    }
 
-   if (!info->indirect_va)
-      return;
+   const struct radv_cmd_state *state = &cmd_buffer->state;
+   const uint32_t limit = pdev->info.xclipse_model == AC_XCLIPSE_950
+                             ? info->count
+                             : MIN2(info->count, RADV_XCLIPSE_MAX_MESH_DRAWS);
+   for (uint32_t base = 0; base < limit;) {
+      struct radv_draw_info batch = *info;
+      batch.count = MIN2(limit - base, RADV_XCLIPSE_MAX_MESH_DRAWS);
+      batch.indirect_va = radv_xclipse_convert_draw_mesh_tasks(cmd_buffer, info, batch.count, false, base);
+      batch.stride = 16;
+      /* Conversion already zeroes records beyond the remaining count. */
+      if (base)
+         batch.count_va = 0;
+      if (!batch.indirect_va || !radv_before_taskmesh_draw(cmd_buffer, &batch, NULL, false))
+         return;
 
-   if (!radv_before_taskmesh_draw(cmd_buffer, info, NULL, false))
-      return;
-
-   if (has_task) {
-      radv_xclipse_emit_task_draw(cmd_buffer, info, 0, 0, 0);
-   } else {
-      const struct radv_cmd_state *state = &cmd_buffer->state;
-      uint32_t draw_index_reg = 0;
-
-      if (state->uses_drawid)
-         draw_index_reg = (state->vtx_base_sgpr + 8 - SI_SH_REG_OFFSET) >> 2;
-
-      radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, info->indirect_va, info->count, info->count_va,
-                                           draw_index_reg);
+      const uint32_t reg = state->vtx_base_sgpr + 8;
+      if (base && state->uses_drawid) {
+         /* MULTI starts DrawIndex at zero on every packet. */
+         struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+         struct radv_cmd_stream *cs = cmd_buffer->cs;
+         for (uint32_t i = 0; i < batch.count; ++i) {
+            radeon_check_space(device->ws, cs->b, 4);
+            radeon_begin(cs);
+            radeon_set_sh_reg(reg, base + i);
+            radeon_end();
+            radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, batch.indirect_va + 16 * i, 1, 0, 0);
+         }
+      } else {
+         const uint32_t index = state->uses_drawid ? (reg - SI_SH_REG_OFFSET) >> 2 : 0;
+         radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, batch.indirect_va, batch.count, batch.count_va, index);
+      }
+      radv_after_draw(cmd_buffer);
+      base += batch.count;
    }
-
-   radv_after_draw(cmd_buffer);
 }
 
 VKAPI_ATTR void VKAPI_CALL

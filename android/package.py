@@ -69,10 +69,10 @@ def main():
 
     meta = {
         'schemaVersion': 1,
-        'name': 'RADV Xclipse 950 V82',
+        'name': 'RADV Xclipse 950 V84',
         'description': 'RADV for Samsung Xclipse GPUs, based on Mesa %s.' % mesa_version,
         'author': 'Josu64',
-        'packageVersion': '82',
+        'packageVersion': '84',
         'vendor': 'Mesa',
         'driverVersion': vulkan,
         'minApi': int(api_level),
@@ -80,7 +80,7 @@ def main():
     }
 
     os.makedirs(out_dir, exist_ok=True)
-    zip_path = os.path.join(out_dir, 'radv-xclipse-950-V82-%s%s%s.zip' % (mesa_version, suffix, api_suffix))
+    zip_path = os.path.join(out_dir, 'radv-xclipse-950-V84-%s%s%s.zip' % (mesa_version, suffix, api_suffix))
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('meta.json', json.dumps(meta, indent=2) + '\n')
         z.write(lib, 'vulkan.radeon.so')

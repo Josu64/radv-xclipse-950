@@ -552,6 +552,9 @@ struct radv_cmd_buffer {
    uint64_t descriptor_heaps[RADV_MAX_HEAPS];
 
    struct radv_cmd_buffer_upload upload;
+   struct hash_table *x950_tiles;
+   uint64_t x950_table;
+   bool x950_uses_tile_ib;
 
    struct radv_cmd_buffer_queue_state queue_state;
 
