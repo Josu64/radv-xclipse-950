@@ -11,7 +11,7 @@ struct radv_reload_key {
    unsigned bit;
 };
 
-struct radv_reload72 {
+struct radv_r32_reload {
    struct radv_reload_key key;
    bool wrote, pending;
    const void *stream;
@@ -21,9 +21,9 @@ struct radv_reload72 {
 static inline bool
 radv_reload_scope(const VkRenderingInfo *info)
 {
-   return !(info->flags & ~VK_RENDERING_LOCAL_READ_CONCURRENT_ACCESS_CONTROL_BIT_KHR) &&
-          info->layerCount == 1 && !info->viewMask && !info->renderArea.offset.x && !info->renderArea.offset.y &&
-          info->colorAttachmentCount && info->colorAttachmentCount <= 8;
+   return !(info->flags & ~VK_RENDERING_LOCAL_READ_CONCURRENT_ACCESS_CONTROL_BIT_KHR) && info->layerCount == 1 &&
+          !info->viewMask && !info->renderArea.offset.x && !info->renderArea.offset.y && info->colorAttachmentCount &&
+          info->colorAttachmentCount <= 8;
 }
 
 static inline bool
@@ -35,21 +35,21 @@ radv_reload_target(const VkRenderingAttachmentInfo *att, VkExtent2D area, VkExte
    return att->imageLayout == VK_IMAGE_LAYOUT_GENERAL && att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
           att->storeOp == VK_ATTACHMENT_STORE_OP_STORE && att->resolveMode == VK_RESOLVE_MODE_NONE &&
           area.width == extent.width && area.height == extent.height && extent.depth == 1 &&
-          !(flags & ~(uint64_t)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
-          (usage & required) == required && !(usage & ~allowed);
+          !(flags & ~(uint64_t)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && (usage & required) == required &&
+          !(usage & ~allowed);
 }
 
 static inline void
-radv_reload_forget(struct radv_reload72 *s)
+radv_reload_forget(struct radv_r32_reload *s)
 {
-   *s = (struct radv_reload72){0};
+   *s = (struct radv_r32_reload){0};
 }
 
 /* Reject unaccounted command stream work. Advance only across checked
  * dependencies and image-to-buffer reads. Command chunk changes can miss
  * a match but must never allow an unobserved producer. */
 static inline bool
-radv_reload_contiguous(struct radv_reload72 *s, const void *stream, unsigned pos)
+radv_reload_contiguous(struct radv_r32_reload *s, const void *stream, unsigned pos)
 {
    if (s->pending && (s->stream != stream || s->end != pos))
       radv_reload_forget(s);
@@ -57,7 +57,7 @@ radv_reload_contiguous(struct radv_reload72 *s, const void *stream, unsigned pos
 }
 
 static inline void
-radv_reload_mark(struct radv_reload72 *s, const void *stream, unsigned pos)
+radv_reload_mark(struct radv_r32_reload *s, const void *stream, unsigned pos)
 {
    if (s->pending) {
       s->stream = stream;
@@ -66,7 +66,7 @@ radv_reload_mark(struct radv_reload72 *s, const void *stream, unsigned pos)
 }
 
 static inline void
-radv_reload_transition(struct radv_reload72 *s, const void *image, VkImageLayout src, VkImageLayout dst,
+radv_reload_transition(struct radv_r32_reload *s, const void *image, VkImageLayout src, VkImageLayout dst,
                        unsigned src_family, unsigned dst_family)
 {
    if (s->pending && s->key.image == image &&
@@ -75,8 +75,8 @@ radv_reload_transition(struct radv_reload72 *s, const void *image, VkImageLayout
 }
 
 static inline bool
-radv_reload_copy(struct radv_reload72 *s, const void *stream, unsigned pos, const void *image,
-                 VkImageLayout layout, const void *dest_bo)
+radv_reload_copy(struct radv_r32_reload *s, const void *stream, unsigned pos, const void *image, VkImageLayout layout,
+                 const void *dest_bo)
 {
    if (!radv_reload_contiguous(s, stream, pos))
       return false;
@@ -86,18 +86,17 @@ radv_reload_copy(struct radv_reload72 *s, const void *stream, unsigned pos, cons
 }
 
 static inline bool
-radv_reload_begin(struct radv_reload72 *s, struct radv_reload_key next, const void *stream, unsigned pos)
+radv_reload_begin(struct radv_r32_reload *s, struct radv_reload_key next, const void *stream, unsigned pos)
 {
-   bool match = radv_reload_contiguous(s, stream, pos) && next.bit && next.image && next.view &&
-                next.bo && next.address &&
-                next.image == s->key.image && next.view == s->key.view && next.bo == s->key.bo &&
+   bool match = radv_reload_contiguous(s, stream, pos) && next.bit && next.image && next.view && next.bo &&
+                next.address && next.image == s->key.image && next.view == s->key.view && next.bo == s->key.bo &&
                 next.address == s->key.address;
-   *s = (struct radv_reload72){.key = next};
+   *s = (struct radv_r32_reload){.key = next};
    return match;
 }
 
 static inline void
-radv_reload_draw(struct radv_reload72 *s, unsigned writes, bool feedback, bool supported)
+radv_reload_draw(struct radv_r32_reload *s, unsigned writes, bool feedback, bool supported)
 {
    if (!s->key.image || s->pending)
       return;
@@ -108,7 +107,7 @@ radv_reload_draw(struct radv_reload72 *s, unsigned writes, bool feedback, bool s
 }
 
 static inline void
-radv_reload_end(struct radv_reload72 *s, const void *stream, unsigned pos)
+radv_reload_end(struct radv_r32_reload *s, const void *stream, unsigned pos)
 {
    if (!s->wrote || s->pending) {
       radv_reload_forget(s);

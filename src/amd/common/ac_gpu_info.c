@@ -558,7 +558,7 @@ ac_xclipse_filter_emulation(const struct radeon_info *info)
    const char *source;
    const int enabled = xclipse_knob_int("RADV_XCLIPSE_FILTER_EMU", "debug.radv_xclipse_filter_emu", &source);
 #ifdef __ANDROID__
-   /* Enable the experimental path for stock APK validation. Honor explicit overrides. */
+   /* Default to R16 filter emulation on Android unless explicitly overridden. */
    if (enabled == -1 && !strcmp(source, "default"))
       return true;
 #endif

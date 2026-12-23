@@ -23,7 +23,8 @@
 #include "radv_pipeline_graphics.h"
 #include "radv_video.h"
 #ifdef __ANDROID__
-#include "radv_writer202.h"
+#include "radv_r32_history.h"
+#include "radv_r32_writer.h"
 #endif
 
 extern const struct vk_command_buffer_ops radv_cmd_buffer_ops;
@@ -184,20 +185,16 @@ struct radv_attachment {
    VkImageLayout stencil_resolve_layout;
 };
 
-#ifdef __ANDROID__
-#include "radv_feedback139.h"
-#endif
-
 struct radv_rendering_state {
 #ifdef __ANDROID__
-   struct radv_history139 history139;
-   unsigned policy139;
-   uint32_t instance127;
-   struct radv_writer202 writer202;
-   struct radv_reload_key scope218;
-   bool protected256;
+   struct radv_r32_history r32_history;
+   bool track_r32_feedback;
+   uint32_t rendering_id;
+   struct radv_r32_writer r32_writer;
+   struct radv_reload_key expanded_r32;
+   bool mutable_pairs_expanded;
    bool rg8_compressed;
-   bool depth153, pending153;
+   bool has_depth_attachment, pending_precise_query_end;
 #endif
    bool active;
    bool has_image_views;
@@ -314,7 +311,7 @@ struct radv_cond_render_state {
 
 struct radv_cmd_state {
 #ifdef __ANDROID__
-   uint64_t effective127;
+   uint64_t last_flush_bits;
 #endif
    uint64_t dirty;
    uint64_t dirty_dynamic;
@@ -525,8 +522,8 @@ struct radv_cmd_buffer {
    struct vk_command_buffer vk;
 
 #ifdef __ANDROID__
-   uint32_t next_render127;
-   struct radv_reload72 reload72;
+   uint32_t rendering_count;
+   struct radv_r32_reload r32_reload;
    const struct radv_image *expansion_target;
    bool expansion_recorded;
 #endif
